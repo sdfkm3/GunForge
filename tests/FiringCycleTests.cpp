@@ -85,5 +85,55 @@ int main()
     failures += Expect(completeResult.cycleCompletedThisStep, "cycle completion is emitted once");
     failures += Expect(cycle.GetCompletedCycleCount() == 1, "completed cycle count increments to one");
 
+    // Dry fire: closed empty action, cocked hammer, trigger falls on nothing
+    FiringCycle dry{};
+    dry.Reset();
+    MechanismStepInput dryInput{};
+    dryInput.boltForward = true;
+    dryInput.boltLocked = true;
+    dry.Update(dryInput, 1.0f / 240.0f);
+    failures += Expect(dry.GetState() == FiringCycleState::Locked,
+        "closed empty action locks for dry fire");
+
+    dryInput.hammerCocked = true;
+    dry.Update(dryInput, 1.0f / 240.0f);
+    dryInput.triggerPressed = true;
+    const auto dryFire = dry.Update(dryInput, 1.0f / 240.0f);
+    failures += Expect(dryFire.firedThisStep, "dry trigger press still drops the hammer");
+
+    StepForSeconds(dry, dryInput, 0.06f);
+    failures += Expect(dry.GetState() == FiringCycleState::Locked,
+        "dry fire returns to locked with a spent hammer");
+    failures += Expect(dry.GetCompletedCycleCount() == 0,
+        "dry fire does not complete a firing cycle");
+
+    // Unfired extraction: locking then opening the bolt skips firing
+    FiringCycle unfired{};
+    unfired.Reset();
+    MechanismStepInput unfiredInput{};
+    unfiredInput.roundChambered = true;
+    unfired.Update(unfiredInput, 1.0f / 240.0f);
+    unfiredInput.boltForward = true;
+    unfiredInput.boltLocked = true;
+    unfired.Update(unfiredInput, 1.0f / 240.0f);
+    unfiredInput.boltForward = false;
+    unfiredInput.boltLocked = false;
+    unfiredInput.boltUnlocked = true;
+    unfired.Update(unfiredInput, 1.0f / 240.0f);
+    failures += Expect(unfired.GetState() == FiringCycleState::Unlocking,
+        "opening a locked action skips straight to unlocking");
+
+    unfiredInput.caseExtracted = true;
+    unfired.Update(unfiredInput, 1.0f / 240.0f);
+    unfiredInput.caseExtracted = false;
+    unfiredInput.caseEjected = true;
+    const auto unfiredEject = unfired.Update(unfiredInput, 1.0f / 240.0f);
+    failures += Expect(unfired.GetState() == FiringCycleState::Empty,
+        "unfired round ejects back to empty");
+    failures += Expect(!unfiredEject.cycleCompletedThisStep,
+        "unfired round does not complete a firing cycle");
+    failures += Expect(unfired.GetCompletedCycleCount() == 0,
+        "unfired round does not increment the cycle count");
+
     return failures == 0 ? 0 : 1;
 }

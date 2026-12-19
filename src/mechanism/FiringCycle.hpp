@@ -56,6 +56,7 @@ private:
     FiringCycleState state_ = FiringCycleState::Empty;
     float timeInState_ = 0.0f;
     unsigned int completedCycles_ = 0;
+    bool roundFired_ = false; // the chambered round actually went off
 };
 
 } // namespace gunforge

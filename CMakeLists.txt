@@ -13,6 +13,30 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(FetchContent)
 set(FETCHCONTENT_QUIET FALSE)
 
+# Prefer manually prepared local dependencies. This avoids repeated GitHub clones
+# when the network is slow or unavailable.
+set(GUNFORGE_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+
+if(EXISTS "${GUNFORGE_THIRD_PARTY_DIR}/raylib/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_RAYLIB "${GUNFORGE_THIRD_PARTY_DIR}/raylib" CACHE PATH "" FORCE)
+    message(STATUS "Using local raylib: ${GUNFORGE_THIRD_PARTY_DIR}/raylib")
+endif()
+
+if(EXISTS "${GUNFORGE_THIRD_PARTY_DIR}/JoltPhysics/Build/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_JOLTPHYSICS "${GUNFORGE_THIRD_PARTY_DIR}/JoltPhysics" CACHE PATH "" FORCE)
+    message(STATUS "Using local Jolt Physics: ${GUNFORGE_THIRD_PARTY_DIR}/JoltPhysics")
+endif()
+
+if(EXISTS "${GUNFORGE_THIRD_PARTY_DIR}/imgui/imgui.h")
+    set(FETCHCONTENT_SOURCE_DIR_IMGUI "${GUNFORGE_THIRD_PARTY_DIR}/imgui" CACHE PATH "" FORCE)
+    message(STATUS "Using local Dear ImGui: ${GUNFORGE_THIRD_PARTY_DIR}/imgui")
+endif()
+
+if(EXISTS "${GUNFORGE_THIRD_PARTY_DIR}/rlimgui/rlImGui.cpp")
+    set(FETCHCONTENT_SOURCE_DIR_RLIMGUI "${GUNFORGE_THIRD_PARTY_DIR}/rlimgui" CACHE PATH "" FORCE)
+    message(STATUS "Using local rlImGui: ${GUNFORGE_THIRD_PARTY_DIR}/rlimgui")
+endif()
+
 FetchContent_Declare(
     raylib
     GIT_REPOSITORY https://github.com/raysan5/raylib.git
@@ -28,12 +52,14 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
     GIT_TAG master
     GIT_SHALLOW TRUE
+    SOURCE_SUBDIR Build
 )
 set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
 set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
 set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
 set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
 set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
 set(CROSS_PLATFORM_DETERMINISTIC ${GUNFORGE_CROSS_PLATFORM_DETERMINISTIC} CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(JoltPhysics)
 
@@ -58,7 +84,7 @@ target_compile_definitions(GunForge PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(GunForge PRIVATE /W4 /permissive-)
+    target_compile_options(GunForge PRIVATE /W4 /permissive- /utf-8)
 else()
     target_compile_options(GunForge PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -111,6 +137,9 @@ if(GUNFORGE_BUILD_TESTS)
     )
     target_include_directories(GunForgeTests PRIVATE src)
     target_compile_features(GunForgeTests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(GunForgeTests PRIVATE /utf-8)
+    endif()
 
     add_test(NAME FiringCycle COMMAND GunForgeTests)
 endif()

@@ -1,6 +1,9 @@
 #include "physics/PhysicsWorld.hpp"
 
 #include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <iostream>
 #include <thread>
 
 #include <Jolt/Jolt.h>
@@ -15,6 +18,28 @@ namespace gunforge
 
 namespace
 {
+
+void TraceImpl(const char* format, ...)
+{
+    char buffer[2048]{};
+
+    va_list arguments;
+    va_start(arguments, format);
+    std::vsnprintf(buffer, sizeof(buffer), format, arguments);
+    va_end(arguments);
+
+    std::cerr << "[Jolt] " << buffer << '\n';
+}
+
+#ifdef JPH_ENABLE_ASSERTS
+bool AssertFailedImpl(const char* expression, const char* message, const char* file, JPH::uint line)
+{
+    std::cerr << "[Jolt Assert] " << file << ':' << line
+              << " (" << expression << ") "
+              << (message != nullptr ? message : "") << '\n';
+    return true;
+}
+#endif
 
 namespace Layers
 {
@@ -112,6 +137,10 @@ bool PhysicsWorld::Initialize(const Settings& settings)
     simulatedTime_ = 0.0f;
 
     JPH::RegisterDefaultAllocator();
+    JPH::Trace = TraceImpl;
+#ifdef JPH_ENABLE_ASSERTS
+    JPH::AssertFailed = AssertFailedImpl;
+#endif
     JPH::Factory::sInstance = new JPH::Factory();
     JPH::RegisterTypes();
 

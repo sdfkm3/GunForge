@@ -15,6 +15,9 @@ compile_commands.json
 *.vcxproj.filters
 *.vcxproj.user
 
+# Local dependency cache
+third_party/
+
 # Compiled artifacts
 *.obj
 *.o

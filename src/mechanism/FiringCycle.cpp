@@ -13,26 +13,26 @@ const char* ToString(const FiringCycleState state)
     switch (state)
     {
     case FiringCycleState::Empty:
-        return "Empty";
+        return "空仓";
     case FiringCycleState::Feeding:
-        return "Feeding";
+        return "进弹";
     case FiringCycleState::Chambering:
-        return "Chambering";
+        return "推弹入膛";
     case FiringCycleState::Locked:
-        return "Locked";
+        return "已闭锁";
     case FiringCycleState::Cocked:
-        return "Cocked";
+        return "已待击";
     case FiringCycleState::Firing:
-        return "Firing";
+        return "击发中";
     case FiringCycleState::Unlocking:
-        return "Unlocking";
+        return "开锁";
     case FiringCycleState::Extracting:
-        return "Extracting";
+        return "抽壳";
     case FiringCycleState::Ejecting:
-        return "Ejecting";
+        return "抛壳";
     }
 
-    return "Unknown";
+    return "未知";
 }
 
 void FiringCycle::Reset()
@@ -40,6 +40,7 @@ void FiringCycle::Reset()
     state_ = FiringCycleState::Empty;
     timeInState_ = 0.0f;
     completedCycles_ = 0;
+    roundFired_ = false;
 }
 
 MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const float deltaSeconds)
@@ -60,6 +61,11 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
         else if (input.roundChambered)
         {
             EnterState(FiringCycleState::Chambering);
+        }
+        else if (input.boltForward && input.boltLocked)
+        {
+            // Closed and locked on an empty chamber: ready to dry-fire
+            EnterState(FiringCycleState::Locked);
         }
         break;
 
@@ -99,7 +105,9 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
         }
         else if (input.triggerPressed)
         {
+            // The hammer always falls; only a chambered round goes off
             result.firedThisStep = true;
+            roundFired_ = input.roundChambered;
             EnterState(FiringCycleState::Firing);
         }
         break;
@@ -107,7 +115,15 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
     case FiringCycleState::Firing:
         if (timeInState_ >= kFiringEventDuration)
         {
-            EnterState(FiringCycleState::Unlocking);
+            if (roundFired_)
+            {
+                EnterState(FiringCycleState::Unlocking);
+            }
+            else
+            {
+                // Dry fire: nothing to extract, just back to a spent hammer
+                EnterState(FiringCycleState::Locked);
+            }
         }
         break;
 
@@ -129,8 +145,14 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
         if (input.caseEjected)
         {
             EnterState(FiringCycleState::Empty);
-            ++completedCycles_;
-            result.cycleCompletedThisStep = true;
+            // Only a round that actually went off completes a firing cycle;
+            // an unfired round pulled out by opening the bolt does not count
+            if (roundFired_)
+            {
+                ++completedCycles_;
+                result.cycleCompletedThisStep = true;
+            }
+            roundFired_ = false;
         }
         break;
     }
