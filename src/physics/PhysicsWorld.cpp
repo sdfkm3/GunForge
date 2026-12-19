@@ -1,0 +1,180 @@
+#include "physics/PhysicsWorld.hpp"
+
+#include <algorithm>
+#include <thread>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/RegisterTypes.h>
+
+namespace gunforge
+{
+
+namespace
+{
+
+namespace Layers
+{
+constexpr JPH::ObjectLayer NonMoving = 0;
+constexpr JPH::ObjectLayer Moving = 1;
+}
+
+class BroadPhaseLayerInterface final : public JPH::BroadPhaseLayerInterface
+{
+public:
+    BroadPhaseLayerInterface()
+        : nonMoving_(JPH::BroadPhaseLayer::Type(0))
+        , moving_(JPH::BroadPhaseLayer::Type(1))
+    {
+    }
+
+    JPH::uint GetNumBroadPhaseLayers() const override
+    {
+        return 2;
+    }
+
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(const JPH::ObjectLayer layer) const override
+    {
+        return layer == Layers::NonMoving ? nonMoving_ : moving_;
+    }
+
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char* GetBroadPhaseLayerName(const JPH::BroadPhaseLayer layer) const override
+    {
+        return layer == nonMoving_ ? "NON_MOVING" : "MOVING";
+    }
+#endif
+
+private:
+    JPH::BroadPhaseLayer nonMoving_;
+    JPH::BroadPhaseLayer moving_;
+};
+
+class ObjectVsBroadPhaseLayerFilter final : public JPH::ObjectVsBroadPhaseLayerFilter
+{
+public:
+    bool ShouldCollide(const JPH::ObjectLayer, const JPH::BroadPhaseLayer) const override
+    {
+        return true;
+    }
+};
+
+class ObjectLayerPairFilter final : public JPH::ObjectLayerPairFilter
+{
+public:
+    bool ShouldCollide(const JPH::ObjectLayer object1, const JPH::ObjectLayer object2) const override
+    {
+        return object1 != object2 || object1 == Layers::Moving;
+    }
+};
+
+} // namespace
+
+struct PhysicsWorld::Impl
+{
+    Impl()
+        : tempAllocator(10 * 1024 * 1024)
+        , jobSystem(
+              JPH::cMaxPhysicsJobs,
+              JPH::cMaxPhysicsBarriers,
+              static_cast<int>(std::max(1u, std::thread::hardware_concurrency()) - 1))
+    {
+    }
+
+    JPH::TempAllocatorImpl tempAllocator;
+    JPH::JobSystemThreadPool jobSystem;
+    JPH::PhysicsSystem physicsSystem;
+
+    BroadPhaseLayerInterface broadPhaseLayerInterface{};
+    ObjectVsBroadPhaseLayerFilter objectVsBroadPhaseLayerFilter{};
+    ObjectLayerPairFilter objectLayerPairFilter{};
+};
+
+PhysicsWorld::PhysicsWorld() = default;
+
+PhysicsWorld::~PhysicsWorld()
+{
+    Shutdown();
+}
+
+bool PhysicsWorld::Initialize(const Settings& settings)
+{
+    if (initialized_ || settings.fixedStepsPerSecond <= 0 || settings.collisionSteps <= 0)
+    {
+        return false;
+    }
+
+    settings_ = settings;
+    paused_ = settings.startPaused;
+    simulatedTime_ = 0.0f;
+
+    JPH::RegisterDefaultAllocator();
+    JPH::Factory::sInstance = new JPH::Factory();
+    JPH::RegisterTypes();
+
+    impl_ = std::make_unique<Impl>();
+    impl_->physicsSystem.Init(
+        1024,
+        0,
+        1024,
+        1024,
+        impl_->broadPhaseLayerInterface,
+        impl_->objectVsBroadPhaseLayerFilter,
+        impl_->objectLayerPairFilter);
+    impl_->physicsSystem.OptimizeBroadPhase();
+
+    initialized_ = true;
+    return true;
+}
+
+void PhysicsWorld::Step(const float fixedDeltaSeconds)
+{
+    if (!initialized_ || paused_ || fixedDeltaSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    impl_->physicsSystem.Update(
+        fixedDeltaSeconds,
+        settings_.collisionSteps,
+        &impl_->tempAllocator,
+        &impl_->jobSystem);
+
+    simulatedTime_ += fixedDeltaSeconds;
+}
+
+void PhysicsWorld::Shutdown()
+{
+    impl_.reset();
+
+    if (initialized_)
+    {
+        JPH::UnregisterTypes();
+        delete JPH::Factory::sInstance;
+        JPH::Factory::sInstance = nullptr;
+    }
+
+    initialized_ = false;
+    paused_ = false;
+    simulatedTime_ = 0.0f;
+}
+
+bool PhysicsWorld::IsInitialized() const
+{
+    return initialized_;
+}
+
+bool PhysicsWorld::IsPaused() const
+{
+    return paused_;
+}
+
+void PhysicsWorld::SetPaused(const bool paused)
+{
+    paused_ = paused;
+}
+
+} // namespace gunforge
