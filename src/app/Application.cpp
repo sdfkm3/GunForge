@@ -15,11 +15,6 @@ namespace
 constexpr float kFixedDeltaSeconds = 1.0f / 240.0f;
 constexpr int kMaxPhysicsStepsPerFrame = 20;
 
-constexpr float kBoltForwardX = -0.15f;
-constexpr float kBoltRearX = -0.75f;
-constexpr float kBoltForwardThreshold = -0.30f;
-constexpr float kBoltUnlockedThreshold = -0.60f;
-constexpr float kBoltSnapRange = 0.06f;
 constexpr float kBoltDragHalfWidthPixels = 42.0f;
 constexpr float kBoltDragHalfHeightPixels = 42.0f;
 constexpr float kBoltKnobHalfWidthPixels = 28.0f;
@@ -29,9 +24,6 @@ constexpr float kBoltKnobHalfHeightPixels = 28.0f;
 constexpr float kHammerPivotX = -1.35f;
 constexpr float kHammerPivotY = 1.0f;
 constexpr float kHammerLength = 0.5f;
-constexpr float kHammerRestAngle = -0.35f;
-constexpr float kHammerCockedAngle = 2.1f;
-constexpr float kHammerCockThreshold = 1.8f;
 constexpr float kHammerReturnSpeed = 6.0f;
 constexpr float kHammerFallSpeed = 25.0f;
 constexpr float kHammerHalfGrabPixels = 30.0f;
@@ -159,6 +151,22 @@ bool Application::Initialize(const AppSettings& settings)
         return false;
     }
 
+    // Bolt becomes a physical slider body; on failure the kinematic path
+    // stays active so the prototype keeps working
+    unsigned int boltHandle = 0;
+    if (physicsWorld_.CreateBoltBody(
+            boltPositionX_,
+            -1.20f,
+            0.10f,
+            0.25f,
+            0.25f,
+            0.35f,
+            boltHandle))
+    {
+        boltBodyHandle_ = boltHandle;
+        boltPhysicsActive_ = true;
+    }
+
     if (!workbench_.Initialize())
     {
         physicsWorld_.Shutdown();
@@ -241,12 +249,40 @@ int Application::Run()
                  0.16f + pinTipOffset, 0.07f, 0.07f,
                  hammerStriking ? RED : kColorFiringPin);
 
-        // Bolt body (inside receiver) + charging handle sticking out on top
+        // Bolt travel rail: always-on motion range indicator
+        const Color railColor{kColorBolt.r, kColorBolt.g, kColorBolt.b, 110};
+        DrawLine3D({tuning_.boltRearX, 1.0f, 0.35f}, {tuning_.boltForwardX, 1.0f, 0.35f}, railColor);
+        DrawLine3D({tuning_.boltRearX, 0.9f, 0.35f}, {tuning_.boltRearX, 1.1f, 0.35f}, railColor);
+        DrawLine3D({tuning_.boltForwardX, 0.9f, 0.35f}, {tuning_.boltForwardX, 1.1f, 0.35f}, railColor);
+
+        // Bolt body (inside receiver) + refined sub-parts
         const bool boltHovered = IsMouseOverBolt();
         const Color boltColor = kColorBolt;
         DrawCube({boltPositionX_, 1.0f, 0.0f}, 0.45f, 0.5f, 0.5f, boltColor);
         DrawCubeWires({boltPositionX_, 1.0f, 0.0f}, 0.45f, 0.5f, 0.5f,
                       boltHovered ? YELLOW : BLACK);
+
+        // Locking lugs on the bolt face (engage the receiver raceway)
+        DrawCube({boltPositionX_ + 0.16f, 1.26f, 0.15f}, 0.12f, 0.08f, 0.12f, boltColor);
+        DrawCube({boltPositionX_ + 0.16f, 1.26f, -0.15f}, 0.12f, 0.08f, 0.12f, boltColor);
+
+        // Cocking piece riding at the bolt tail
+        DrawCube({boltPositionX_ - 0.28f, 1.0f, 0.0f}, 0.08f, 0.3f, 0.3f, boltColor);
+
+        // Bolt handle: rotates as the bolt moves (rotation = unlock angle)
+        const float boltProgress = std::clamp(
+            (tuning_.boltForwardX - boltPositionX_) / (tuning_.boltForwardX - tuning_.boltRearX),
+            0.0f,
+            1.0f);
+        const float handleAngle = boltProgress * 1.3f;
+        const Vector3 handleRoot{boltPositionX_ - 0.05f, 1.05f, 0.26f};
+        const Vector3 handleTip{
+            handleRoot.x,
+            handleRoot.y - 0.28f * std::cos(handleAngle),
+            handleRoot.z + 0.28f * std::sin(handleAngle),
+        };
+        DrawLine3D(handleRoot, handleTip, boltHovered ? GOLD : boltColor);
+        DrawSphere(handleTip, 0.07f, boltHovered ? GOLD : boltColor);
 
         // Charging handle stem + knob (grabbable)
         DrawCube({boltPositionX_, 1.3f, 0.0f}, 0.12f, 0.2f, 0.12f, kColorBolt);
@@ -266,6 +302,23 @@ int Application::Run()
         const bool hammerCocked = toggles_.hammerCocked;
         const Color hammerColor = kColorHammer;
         const bool hammerHovered = IsMouseOverHammer();
+
+        // Hammer swing sector: always-on motion range indicator
+        const Color sectorColor{kColorHammer.r, kColorHammer.g, kColorHammer.b, 110};
+        constexpr int kSectorSegments = 24;
+        for (int i = 0; i < kSectorSegments; ++i)
+        {
+            const float a0 = tuning_.hammerRestAngle
+                + (tuning_.hammerCockedAngle - tuning_.hammerRestAngle) * i / kSectorSegments;
+            const float a1 = tuning_.hammerRestAngle
+                + (tuning_.hammerCockedAngle - tuning_.hammerRestAngle) * (i + 1) / kSectorSegments;
+            DrawLine3D(
+                {kHammerPivotX + kHammerLength * std::cos(a0),
+                 kHammerPivotY + kHammerLength * std::sin(a0), 0.0f},
+                {kHammerPivotX + kHammerLength * std::cos(a1),
+                 kHammerPivotY + kHammerLength * std::sin(a1), 0.0f},
+                sectorColor);
+        }
 
         DrawSphere(hammerPivot, 0.07f, DARKGRAY);
         DrawLine3D(hammerPivot, hammerTip3, hammerColor);
@@ -354,7 +407,11 @@ int Application::Run()
                    " | B 枪机归位 | R 装弹 | T 扣扳机 | X 抽壳 | E 抛壳",
                    {20, 680}, 14, 1, LIGHTGRAY);
 
-        workbench_.Draw(ToString(lastResult_.state), firingCycle_.GetCompletedCycleCount(), lastResult_.timeInState);
+
+        workbench_.Draw(ToString(lastResult_.state),
+                        firingCycle_.GetCompletedCycleCount(),
+                        lastResult_.timeInState,
+                        tuning_);
 
         EndDrawing();
     }
@@ -416,6 +473,20 @@ void Application::UpdateCameraOrbit()
 
 MechanismStepInput Application::BuildMechanismInput()
 {
+    if (boltPhysicsActive_)
+    {
+        // The physical body owns the bolt position now
+        boltPositionX_ = physicsWorld_.GetBodyPositionX(boltBodyHandle_);
+    }
+    else
+    {
+        // Slider edits may have shrunk the travel: keep the pose valid
+        boltPositionX_ = std::clamp(
+            boltPositionX_, tuning_.boltRearX, tuning_.boltForwardX);
+    }
+    hammerAngle_ = std::clamp(
+        hammerAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
+
     HandleBoltMouseDrag();
     HandleHammerMouseDrag();
 
@@ -423,23 +494,23 @@ MechanismStepInput Application::BuildMechanismInput()
     if (hammerFalling_)
     {
         hammerAngle_ = std::max(
-            kHammerRestAngle,
+            tuning_.hammerRestAngle,
             hammerAngle_ - kHammerFallSpeed * GetFrameTime());
-        if (hammerAngle_ <= kHammerRestAngle)
+        if (hammerAngle_ <= tuning_.hammerRestAngle)
         {
             hammerFalling_ = false;
         }
     }
-    toggles_.hammerCocked = hammerAngle_ >= kHammerCockThreshold;
+    toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
 
     // Released before the sear notch: the hammer springs forward again
     if (!hammerDragging_
         && !hammerFalling_
-        && hammerAngle_ > kHammerRestAngle
-        && hammerAngle_ < kHammerCockThreshold)
+        && hammerAngle_ > tuning_.hammerRestAngle
+        && hammerAngle_ < tuning_.hammerCockThreshold)
     {
         hammerAngle_ = std::max(
-            kHammerRestAngle,
+            tuning_.hammerRestAngle,
             hammerAngle_ - kHammerReturnSpeed * GetFrameTime());
     }
 
@@ -450,15 +521,24 @@ MechanismStepInput Application::BuildMechanismInput()
     }
     if (IsKeyPressed(KEY_B))
     {
-        const bool moveRear = boltPositionX_ > (kBoltForwardX + kBoltRearX) * 0.5f;
-        boltPositionX_ = moveRear ? kBoltRearX : kBoltForwardX;
+        const bool moveRear = boltPositionX_ > (tuning_.boltForwardX + tuning_.boltRearX) * 0.5f;
+        if (boltPhysicsActive_)
+        {
+            // Hand the snap over to the physics servo
+            boltServoTargetX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
+            boltServoActive_ = true;
+        }
+        else
+        {
+            boltPositionX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
+        }
     }
     if (IsKeyPressed(KEY_H))
     {
         // Snap the hammer to the opposite end as a debug shortcut
-        hammerAngle_ = (hammerAngle_ >= kHammerCockThreshold)
-            ? kHammerRestAngle
-            : kHammerCockedAngle;
+        hammerAngle_ = (hammerAngle_ >= tuning_.hammerCockThreshold)
+            ? tuning_.hammerRestAngle
+            : tuning_.hammerCockedAngle;
     }
     if (IsKeyPressed(KEY_U))
     {
@@ -478,7 +558,7 @@ MechanismStepInput Application::BuildMechanismInput()
 
     MechanismStepInput input{};
     input.roundChambered = toggles_.roundChambered;
-    input.boltForward = boltPositionX_ >= kBoltForwardThreshold;
+    input.boltForward = boltPositionX_ >= tuning_.boltForwardThreshold;
     // Bolt closing engages the lock automatically, round or no round;
     // pulling the bolt rear drops it out of engagement again
     if (input.boltForward)
@@ -493,7 +573,7 @@ MechanismStepInput Application::BuildMechanismInput()
     input.hammerCocked = toggles_.hammerCocked;
     input.triggerPressed = IsKeyDown(KEY_T);
     input.boltUnlocked =
-        boltPositionX_ <= kBoltUnlockedThreshold || toggles_.boltUnlocked;
+        boltPositionX_ <= tuning_.boltUnlockedThreshold || toggles_.boltUnlocked;
     input.caseExtracted = toggles_.caseExtracted;
     input.caseEjected = toggles_.caseEjected;
     return input;
@@ -576,12 +656,12 @@ void Application::HandleHammerMouseDrag()
     // Pulling the thumb piece downward/rearward cocks the hammer
     const float deltaPixels = static_cast<float>(GetMouseDelta().y);
     hammerAngle_ += deltaPixels * 0.012f;
-    hammerAngle_ = std::clamp(hammerAngle_, kHammerRestAngle, kHammerCockedAngle);
+    hammerAngle_ = std::clamp(hammerAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
 
     // Snap to the cocked notch when past the threshold
-    if (hammerAngle_ >= kHammerCockThreshold)
+    if (hammerAngle_ >= tuning_.hammerCockThreshold)
     {
-        hammerAngle_ = kHammerCockedAngle;
+        hammerAngle_ = tuning_.hammerCockedAngle;
     }
 }
 
@@ -609,11 +689,23 @@ void Application::HandleBoltMouseDrag()
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && IsMouseOverBolt() && !hammerDragging_)
     {
         boltDragging_ = true;
+        boltServoActive_ = false;
         previousMouseX_ = static_cast<float>(GetMouseX());
     }
 
     if (!boltDragging_)
     {
+        // Only the B-snap servo drives while idle; with gravity off and
+        // no damping there is nothing to hold against
+        if (boltPhysicsActive_ && boltServoActive_)
+        {
+            physicsWorld_.SetBodyServoTarget(
+                boltBodyHandle_, boltServoTargetX_, 3.0f);
+            if (std::abs(boltPositionX_ - boltServoTargetX_) <= 0.005f)
+            {
+                boltServoActive_ = false;
+            }
+        }
         return;
     }
 
@@ -627,16 +719,33 @@ void Application::HandleBoltMouseDrag()
     const float mouseDeltaPixels = currentMouseX - previousMouseX_;
     const float pixelsPerWorldUnit = GetBoltPlanePixelsPerWorldUnit();
 
-    boltPositionX_ += mouseDeltaPixels / pixelsPerWorldUnit;
-    boltPositionX_ = std::clamp(boltPositionX_, kBoltRearX, kBoltForwardX);
+    float targetX =
+        boltPositionX_ + mouseDeltaPixels / pixelsPerWorldUnit;
+    targetX = std::clamp(targetX, tuning_.boltRearX, tuning_.boltForwardX);
 
-    if (std::abs(boltPositionX_ - kBoltForwardX) <= kBoltSnapRange)
+    if (std::abs(targetX - tuning_.boltForwardX) <= tuning_.boltSnapRange)
     {
-        boltPositionX_ = kBoltForwardX;
+        targetX = tuning_.boltForwardX;
     }
-    else if (std::abs(boltPositionX_ - kBoltRearX) <= kBoltSnapRange)
+    else if (std::abs(targetX - tuning_.boltRearX) <= tuning_.boltSnapRange)
     {
-        boltPositionX_ = kBoltRearX;
+        targetX = tuning_.boltRearX;
+    }
+
+    if (boltPhysicsActive_)
+    {
+        // A locked bolt resists being pulled open, but yields slowly;
+        // once past the unlock threshold the lock drops and it runs free
+        const bool heldByLock =
+            toggles_.boltLocked
+            && boltPositionX_ >= tuning_.boltForwardThreshold
+            && targetX < boltPositionX_;
+        const float maxSpeed = heldByLock ? 0.35f : 2.5f;
+        physicsWorld_.SetBodyServoTarget(boltBodyHandle_, targetX, maxSpeed);
+    }
+    else
+    {
+        boltPositionX_ = targetX;
     }
 
     previousMouseX_ = currentMouseX;

@@ -1,5 +1,7 @@
 #include "workbench/Workbench.hpp"
 
+#include <algorithm>
+
 #if GUNFORGE_ENABLE_IMGUI
 #include "imgui.h"
 #include "rlImGui.h"
@@ -61,7 +63,8 @@ bool Workbench::Initialize()
 void Workbench::Draw(
     const std::string& stateName,
     const unsigned int completedCycles,
-    const float timeInState)
+    const float timeInState,
+    MechanismTuning& tuning)
 {
 #if GUNFORGE_ENABLE_IMGUI
     if (!initialized_)
@@ -87,6 +90,36 @@ void Workbench::Draw(
     ImGui::Text("X 抽壳   E 抛壳");
 
     ImGui::Separator();
+    ImGui::Text("半透明轨道 / 扇形 = 运动范围");
+
+    ImGui::Separator();
+    ImGui::Text("结构参数（实时生效）：");
+    ImGui::DragFloat("枪机前端位置", &tuning.boltForwardX, 0.005f, -0.60f, 0.0f, "%.2f");
+    ImGui::DragFloat("枪机后端位置", &tuning.boltRearX, 0.005f, -1.20f, -0.30f, "%.2f");
+    ImGui::DragFloat("到位判定阈值", &tuning.boltForwardThreshold, 0.005f, -1.20f, 0.0f, "%.2f");
+    ImGui::DragFloat("开锁判定阈值", &tuning.boltUnlockedThreshold, 0.005f, -1.20f, 0.0f, "%.2f");
+    ImGui::DragFloat("端点吸附范围", &tuning.boltSnapRange, 0.002f, 0.0f, 0.20f, "%.2f");
+    ImGui::DragFloat("击锤静止角", &tuning.hammerRestAngle, 0.01f, -1.50f, 0.50f, "%.2f");
+    ImGui::DragFloat("击锤待击角", &tuning.hammerCockedAngle, 0.01f, 0.50f, 3.10f, "%.2f");
+    ImGui::DragFloat("待击卡入阈值", &tuning.hammerCockThreshold, 0.01f, -0.50f, 3.00f, "%.2f");
+
+    // Keep the geometry self-consistent after slider edits
+    tuning.boltRearX = std::min(tuning.boltRearX, tuning.boltForwardX - 0.10f);
+    tuning.boltForwardThreshold = std::clamp(
+        tuning.boltForwardThreshold, tuning.boltRearX, tuning.boltForwardX);
+    tuning.boltUnlockedThreshold = std::clamp(
+        tuning.boltUnlockedThreshold, tuning.boltRearX, tuning.boltForwardX);
+    if (tuning.boltUnlockedThreshold > tuning.boltForwardThreshold)
+    {
+        tuning.boltUnlockedThreshold = tuning.boltForwardThreshold;
+    }
+    tuning.hammerCockedAngle = std::max(tuning.hammerCockedAngle,
+                                        tuning.hammerRestAngle + 0.30f);
+    tuning.hammerCockThreshold = std::clamp(
+        tuning.hammerCockThreshold,
+        tuning.hammerRestAngle + 0.10f,
+        tuning.hammerCockedAngle);
+
     ImGui::Text("零件图例：");
     const auto legendItem = [](const char* name, const Color color)
     {

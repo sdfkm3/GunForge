@@ -3,6 +3,7 @@
 #include "raylib.h"
 
 #include "mechanism/FiringCycle.hpp"
+#include "mechanism/MechanismTuning.hpp"
 #include "physics/PhysicsWorld.hpp"
 #include "workbench/Workbench.hpp"
 
@@ -53,7 +54,12 @@ private:
     MechanismStepResult lastResult_{};
 
     PrototypeToggles toggles_{};
+    MechanismTuning tuning_{};
     Camera3D camera_{};
+    unsigned int boltBodyHandle_ = 0;
+    bool boltPhysicsActive_ = false;
+    float boltServoTargetX_ = 0.0f;
+    bool boltServoActive_ = false;
     Font chineseFont_{};
     bool chineseFontLoaded_ = false;
     float cameraYaw_ = 0.708f;
