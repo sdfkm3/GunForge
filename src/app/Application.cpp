@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "raylib.h"
+#include "rlgl.h"
 #include "render/MechanismColors.hpp"
 
 namespace gunforge
@@ -26,7 +27,15 @@ constexpr float kHammerPivotY = 1.0f;
 constexpr float kHammerLength = 0.5f;
 constexpr float kHammerReturnSpeed = 6.0f;
 constexpr float kHammerFallSpeed = 25.0f;
+constexpr float kHammerDriveSpeed = 16.0f;
+constexpr float kHammerLimitMargin = 0.06f;
+constexpr float kHammerFinishTolerance = 0.03f;
 constexpr float kHammerHalfGrabPixels = 30.0f;
+constexpr float kBoltSnapSpeed = 4.0f;
+constexpr float kBoltDragSpeed = 2.5f;
+constexpr float kBoltLockedDragSpeed = 0.35f;
+constexpr float kBoltServoDoneTolerance = 0.0025f;
+constexpr float kChamberCenterX = 0.25f;
 // Virtual grab point outside the receiver: the hammer tip sits inside
 // the action at rest, so dragging is offered at this fixed marker too
 constexpr float kHammerGrabProxyX = -1.75f;
@@ -68,7 +77,9 @@ Font LoadChineseHudFont()
         "GunForge 机构原型",
         "状态：",
         "完成循环：",
-        "已击发",
+        "击发：实弹",
+        "击发：空击",
+        "循环 +1",
         "未知",
         "空仓",
         "进弹",
@@ -79,8 +90,17 @@ Font LoadChineseHudFont()
         "开锁",
         "抽壳",
         "抛壳",
-        "右键：环绕视角 | 滚轮：缩放 | 左键：拖枪机 / 扳击锤"
-        " | B 枪机归位 | R 装弹 | T 扣扳机 | X 抽壳 | E 抛壳",
+        "右键 环绕 | 滚轮 缩放 | 左键 拖枪机 / 扳击锤 | B 枪机换端"
+        " | R 装弹 | 按住 T 扣扳机 | H 击锤换端 | X 抽壳 | E 抛壳 | U 强制开锁",
+        "完成一次击发循环",
+        "实弹",
+        "空击",
+        "击发",
+        "装填：",
+        "无弹",
+        "膛内有弹",
+        "待发",
+        "调试键：X 仅抽壳阶段有效 · E 仅抛壳阶段有效",
     };
 
     std::vector<int> codepoints;
@@ -143,6 +163,11 @@ bool Application::Initialize(const AppSettings& settings)
         SetTargetFPS(60);
     }
 
+    boltPositionX_ = tuning_.boltForwardX;
+    hammerAngle_ = tuning_.hammerRestAngle;
+    hammerReferenceAngle_ = tuning_.hammerRestAngle;
+    hammerTargetAngle_ = tuning_.hammerRestAngle;
+
     PhysicsWorld::Settings physicsSettings{};
     physicsSettings.fixedStepsPerSecond = 240;
     if (!physicsWorld_.Initialize(physicsSettings))
@@ -151,21 +176,46 @@ bool Application::Initialize(const AppSettings& settings)
         return false;
     }
 
-    // Bolt becomes a physical slider body; on failure the kinematic path
-    // stays active so the prototype keeps working
+    // Bolt -> dynamic box on a Jolt slider. The kinematic fallback keeps the
+    // prototype usable if a platform refuses to create the body.
     unsigned int boltHandle = 0;
     if (physicsWorld_.CreateBoltBody(
             boltPositionX_,
-            -1.20f,
-            0.10f,
+            tuning_.boltRearX,
+            tuning_.boltForwardX,
             0.25f,
             0.25f,
-            0.35f,
+            0.8f,
             boltHandle))
     {
         boltBodyHandle_ = boltHandle;
         boltPhysicsActive_ = true;
     }
+
+    // Hammer -> dynamic lever on a Jolt hinge around Z. The initial angle is
+    // the hinge's absolute reference angle, so tuning can still move the rest
+    // and cocked poses at runtime.
+    unsigned int hammerHandle = 0;
+    if (physicsWorld_.CreateHammerBody(
+            kHammerPivotX,
+            kHammerPivotY,
+            kHammerLength,
+            0.05f,
+            0.08f,
+            0.5f,
+            hammerReferenceAngle_,
+            hammerReferenceAngle_ - 0.25f,
+            hammerReferenceAngle_ + 2.85f,
+            hammerHandle))
+    {
+        hammerBodyHandle_ = hammerHandle;
+        hammerPhysicsActive_ = true;
+    }
+    else
+    {
+        TraceLog(LOG_WARNING, "Hammer physics unavailable, using kinematic fallback");
+    }
+    ApplyTuningToPhysics();
 
     if (!workbench_.Initialize())
     {
@@ -188,28 +238,61 @@ int Application::Run()
 
     while (!WindowShouldClose())
     {
+        const float frameDelta = GetFrameTime();
+        firedFlash_ = std::max(0.0f, firedFlash_ - frameDelta);
+        cycleFlash_ = std::max(0.0f, cycleFlash_ - frameDelta);
+        UpdateEjectedCase(frameDelta);
         UpdateCameraOrbit();
-        const MechanismStepInput input = BuildMechanismInput();
-        physicsAccumulator_ += GetFrameTime();
+        MechanismStepInput input = BuildMechanismInput();
+        physicsAccumulator_ += frameDelta;
 
         int steps = 0;
         while (physicsAccumulator_ >= kFixedDeltaSeconds && steps < kMaxPhysicsStepsPerFrame)
         {
-            physicsWorld_.Step(kFixedDeltaSeconds);
+            if (boltPhysicsActive_)
+            {
+                if (boltServoActive_)
+                {
+                    physicsWorld_.SetBodyServoTarget(
+                        boltBodyHandle_, boltServoTargetX_, boltServoMaxSpeed_);
+                }
+                else
+                {
+                    physicsWorld_.StopBody(boltBodyHandle_);
+                }
+            }
+
+            const float hammerSpeed = hammerFalling_
+                ? kHammerFallSpeed
+                : (hammerTargetAngle_ == tuning_.hammerRestAngle && !hammerDragging_
+                       ? kHammerReturnSpeed
+                       : kHammerDriveSpeed);
+            if (hammerPhysicsActive_)
+            {
+                physicsWorld_.SetHammerServoTarget(
+                    hammerBodyHandle_, hammerTargetAngle_, hammerSpeed);
+            }
+            else
+            {
+                const float maxDelta = hammerSpeed * kFixedDeltaSeconds;
+                hammerAngle_ += std::clamp(
+                    hammerTargetAngle_ - hammerAngle_, -maxDelta, maxDelta);
+            }
+
+            RefreshInputFromMechanism(input);
             lastResult_ = firingCycle_.Update(input, kFixedDeltaSeconds);
-            if (lastResult_.firedThisStep)
+            physicsWorld_.Step(kFixedDeltaSeconds);
+
+            if (boltPhysicsActive_ && boltServoActive_ && !boltDragging_
+                && std::abs(physicsWorld_.GetBodyPositionX(boltBodyHandle_)
+                            - boltServoTargetX_) <= kBoltServoDoneTolerance)
             {
-                hammerFalling_ = true;
-                // The bullet leaves; only the case remains in the chamber
-                toggles_.roundChambered = false;
-                toggles_.caseExtracted = false;
+                boltServoActive_ = false;
+                physicsWorld_.StopBody(boltBodyHandle_);
             }
-            if (lastResult_.cycleCompletedThisStep || firingCycle_.GetState() == FiringCycleState::Empty)
-            {
-                // Case is gone (fired or pulled out live), chamber is clear
-                toggles_.caseEjected = false;
-                toggles_.caseExtracted = false;
-            }
+
+            RefreshInputFromMechanism(input);
+            HandleMechanismResult(lastResult_);
             physicsAccumulator_ -= kFixedDeltaSeconds;
             ++steps;
         }
@@ -218,6 +301,9 @@ int Application::Run()
         {
             physicsAccumulator_ = 0.0f;
         }
+
+        UpdatePhysicalReadbacks();
+        toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
 
         BeginDrawing();
         ClearBackground({18, 20, 24, 255});
@@ -365,15 +451,55 @@ int Application::Run()
                    triggerPulled ? GOLD : kColorTrigger);
         DrawSphere(triggerTip, 0.06f, triggerPulled ? GOLD : kColorTrigger);
 
-        if (input.roundChambered && !input.caseExtracted)
+        const auto drawCartridge = [](const Vector3 center, const bool live)
         {
-            DrawCube({0.95f, 1.0f, 0.0f}, 0.22f, 0.28f, 0.28f, kColorRound);
-            DrawCubeWires({0.95f, 1.0f, 0.0f}, 0.22f, 0.28f, 0.28f, DARKBROWN);
+            const Color bodyColor = live ? kColorRound : kColorCase;
+            DrawCube(center, 0.24f, 0.23f, 0.23f, bodyColor);
+            DrawCubeWires(center, 0.24f, 0.23f, 0.23f, DARKBROWN);
+            if (live)
+            {
+                // A rounded bullet nose makes a live round distinguishable
+                // from the spent brass that remains after firing.
+                DrawSphere(
+                    {center.x + 0.145f, center.y, center.z},
+                    0.09f,
+                    kColorRound);
+            }
+            else
+            {
+                // Darker rim at the case head.
+                DrawCube(
+                    {center.x - 0.125f, center.y, center.z},
+                    0.025f,
+                    0.19f,
+                    0.19f,
+                    Color{126, 92, 42, 255});
+            }
+        };
+
+        const bool liveInAction = toggles_.roundChambered || spentCaseInChamber_;
+        if (toggles_.caseExtracted && liveInAction)
+        {
+            // The extractor claw holds the case against the bolt face while
+            // the bolt is being pulled back.
+            drawCartridge(
+                {boltPositionX_ + 0.31f, 1.22f, 0.04f},
+                toggles_.roundChambered);
         }
-        else if (input.caseExtracted && !input.caseEjected)
+        else if (liveInAction)
         {
-            DrawCube({0.55f, 1.35f, 0.0f}, 0.22f, 0.28f, 0.28f, kColorCase);
-            DrawCubeWires({0.55f, 1.35f, 0.0f}, 0.22f, 0.28f, 0.28f, DARKBROWN);
+            drawCartridge({kChamberCenterX, 1.0f, 0.0f}, toggles_.roundChambered);
+        }
+
+        if (ejectedCase_.active)
+        {
+            const Color caseColor = ejectedCase_.spent ? kColorCase : kColorRound;
+            rlPushMatrix();
+            rlTranslatef(ejectedCase_.position.x, ejectedCase_.position.y, ejectedCase_.position.z);
+            rlRotatef(ejectedCase_.spinDegrees, 0.35f, 0.55f, 1.0f);
+            DrawCube({0.0f, 0.0f, 0.0f}, 0.23f, 0.12f, 0.12f, caseColor);
+            DrawCubeWires({0.0f, 0.0f, 0.0f}, 0.23f, 0.12f, 0.12f, DARKBROWN);
+            rlPopMatrix();
         }
 
         if (lastResult_.state == FiringCycleState::Firing)
@@ -390,23 +516,31 @@ int Application::Run()
 
         const Font hudFont = chineseFontLoaded_ ? chineseFont_ : GetFontDefault();
 
-        DrawTextEx(hudFont, "GunForge 机构原型", {20, 20}, 20, 1, RAYWHITE);
+        // Left HUD card: the workbench docks on the right, so these never
+        // cover each other on the default 1280x720 viewport.
+        DrawRectangleRounded({14.0f, 14.0f, 360.0f, 94.0f}, 0.16f, 8, {14, 16, 22, 220});
+        DrawTextEx(hudFont, "GunForge 机构原型", {28, 24}, 20, 1, RAYWHITE);
         DrawTextEx(hudFont, TextFormat("状态：%s", ToString(lastResult_.state)),
-                   {20, 50}, 18, 1, GetStateColor(lastResult_.state));
+                   {28, 52}, 18, 1, GetStateColor(lastResult_.state));
         DrawTextEx(hudFont,
                    TextFormat("完成循环：%u", firingCycle_.GetCompletedCycleCount()),
-                   {20, 75}, 18, 1, RAYWHITE);
+                   {28, 78}, 18, 1, RAYWHITE);
 
-        if (lastResult_.firedThisStep)
+        if (firedFlash_ > 0.0f)
         {
-            DrawTextEx(hudFont, "已击发", {20, 105}, 24, 1, RED);
+            DrawTextEx(hudFont, lastFireWasLive_ ? "击发：实弹" : "击发：空击",
+                       {188, 52}, 18, 1, lastFireWasLive_ ? RED : ORANGE);
+        }
+        if (cycleFlash_ > 0.0f)
+        {
+            DrawTextEx(hudFont, "循环 +1", {188, 78}, 18, 1, GREEN);
         }
 
         DrawTextEx(hudFont,
-                   "右键：环绕视角 | 滚轮：缩放 | 左键：拖枪机 / 扳击锤"
-                   " | B 枪机归位 | R 装弹 | T 扣扳机 | X 抽壳 | E 抛壳",
-                   {20, 680}, 14, 1, LIGHTGRAY);
-
+                   "右键 环绕 | 滚轮 缩放 | 左键 拖枪机 / 扳击锤 | B 枪机换端"
+                   " | R 装弹 | 按住 T 扣扳机 | H 击锤换端 | X 抽壳 | E 抛壳 | U 强制开锁",
+                   {18, static_cast<float>(GetScreenHeight()) - 24.0f},
+                   14, 1, LIGHTGRAY);
 
         workbench_.Draw(ToString(lastResult_.state),
                         firingCycle_.GetCompletedCycleCount(),
@@ -471,96 +605,72 @@ void Application::UpdateCameraOrbit()
     };
 }
 
-MechanismStepInput Application::BuildMechanismInput()
+void Application::UpdatePhysicalReadbacks()
 {
     if (boltPhysicsActive_)
     {
-        // The physical body owns the bolt position now
-        boltPositionX_ = physicsWorld_.GetBodyPositionX(boltBodyHandle_);
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        if (physicsWorld_.GetBodyPosition(boltBodyHandle_, x, y, z))
+        {
+            boltPositionX_ = x;
+        }
     }
     else
     {
-        // Slider edits may have shrunk the travel: keep the pose valid
         boltPositionX_ = std::clamp(
             boltPositionX_, tuning_.boltRearX, tuning_.boltForwardX);
     }
-    hammerAngle_ = std::clamp(
-        hammerAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
 
-    HandleBoltMouseDrag();
-    HandleHammerMouseDrag();
-
-    // A fired hammer falls fast until it hits the firing pin stop
-    if (hammerFalling_)
+    if (hammerPhysicsActive_)
     {
-        hammerAngle_ = std::max(
-            tuning_.hammerRestAngle,
-            hammerAngle_ - kHammerFallSpeed * GetFrameTime());
-        if (hammerAngle_ <= tuning_.hammerRestAngle)
-        {
-            hammerFalling_ = false;
-        }
+        hammerAngle_ = physicsWorld_.GetBodyAngleZ(hammerBodyHandle_);
     }
+    else
+    {
+        hammerAngle_ = std::clamp(
+            hammerAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
+    }
+}
+
+void Application::ApplyTuningToPhysics()
+{
+    if (boltPhysicsActive_)
+    {
+        physicsWorld_.SetBoltLimits(
+            boltBodyHandle_, tuning_.boltRearX, tuning_.boltForwardX);
+    }
+
+    if (hammerPhysicsActive_)
+    {
+        // Keep the hinge's zero/reference angle reachable. The upper bound is
+        // also kept just inside Jolt's +/-pi limit even if the user pulls the
+        // editor sliders to their extremes.
+        const float minAngle = std::min(
+            hammerReferenceAngle_,
+            tuning_.hammerRestAngle - kHammerLimitMargin);
+        const float maxAngle = std::min(
+            hammerReferenceAngle_ + 3.13f,
+            tuning_.hammerCockedAngle + kHammerLimitMargin);
+        physicsWorld_.SetHammerLimits(hammerBodyHandle_, minAngle, maxAngle);
+    }
+}
+
+void Application::RefreshInputFromMechanism(MechanismStepInput& input)
+{
+    UpdatePhysicalReadbacks();
     toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
-
-    // Released before the sear notch: the hammer springs forward again
-    if (!hammerDragging_
-        && !hammerFalling_
-        && hammerAngle_ > tuning_.hammerRestAngle
-        && hammerAngle_ < tuning_.hammerCockThreshold)
+    if (hammerFalling_
+        && hammerAngle_ <= tuning_.hammerRestAngle + kHammerFinishTolerance)
     {
-        hammerAngle_ = std::max(
-            tuning_.hammerRestAngle,
-            hammerAngle_ - kHammerReturnSpeed * GetFrameTime());
+        hammerFalling_ = false;
     }
 
-    if (IsKeyPressed(KEY_R))
-    {
-        // One press feeds one round into the chamber
-        toggles_.roundChambered = true;
-    }
-    if (IsKeyPressed(KEY_B))
-    {
-        const bool moveRear = boltPositionX_ > (tuning_.boltForwardX + tuning_.boltRearX) * 0.5f;
-        if (boltPhysicsActive_)
-        {
-            // Hand the snap over to the physics servo
-            boltServoTargetX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
-            boltServoActive_ = true;
-        }
-        else
-        {
-            boltPositionX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
-        }
-    }
-    if (IsKeyPressed(KEY_H))
-    {
-        // Snap the hammer to the opposite end as a debug shortcut
-        hammerAngle_ = (hammerAngle_ >= tuning_.hammerCockThreshold)
-            ? tuning_.hammerRestAngle
-            : tuning_.hammerCockedAngle;
-    }
-    if (IsKeyPressed(KEY_U))
-    {
-        toggles_.boltUnlocked = !toggles_.boltUnlocked;
-    }
-    if (IsKeyPressed(KEY_X))
-    {
-        // One press pulls the case out of the chamber
-        toggles_.caseExtracted = true;
-    }
-    if (IsKeyPressed(KEY_E))
-    {
-        // One press flings the case out of the gun
-        toggles_.caseEjected = true;
-        toggles_.caseExtracted = false;
-    }
-
-    MechanismStepInput input{};
     input.roundChambered = toggles_.roundChambered;
     input.boltForward = boltPositionX_ >= tuning_.boltForwardThreshold;
-    // Bolt closing engages the lock automatically, round or no round;
-    // pulling the bolt rear drops it out of engagement again
+    // Closing the bolt automatically engages the lock, with or without a
+    // round. Leaving the forward threshold drops the lock out of engagement.
     if (input.boltForward)
     {
         toggles_.boltLocked = true;
@@ -571,11 +681,154 @@ MechanismStepInput Application::BuildMechanismInput()
         toggles_.boltLocked = false;
     }
     input.hammerCocked = toggles_.hammerCocked;
-    input.triggerPressed = IsKeyDown(KEY_T);
     input.boltUnlocked =
         boltPositionX_ <= tuning_.boltUnlockedThreshold || toggles_.boltUnlocked;
     input.caseExtracted = toggles_.caseExtracted;
     input.caseEjected = toggles_.caseEjected;
+}
+
+void Application::HandleMechanismResult(const MechanismStepResult& result)
+{
+    if (result.firedThisStep)
+    {
+        hammerFalling_ = true;
+        hammerTargetAngle_ = tuning_.hammerRestAngle;
+        lastFireWasLive_ = result.liveRoundFiredThisStep;
+        firedFlash_ = 0.75f;
+        toggles_.caseExtracted = false;
+        toggles_.caseEjected = false;
+        if (result.liveRoundFiredThisStep)
+        {
+            // The bullet leaves; its spent case stays in the chamber until
+            // the extraction/ejection steps complete.
+            toggles_.roundChambered = false;
+            spentCaseInChamber_ = true;
+        }
+        else
+        {
+            spentCaseInChamber_ = false;
+        }
+    }
+
+    if (result.caseEjectedThisStep)
+    {
+        SpawnEjectedCase(spentCaseInChamber_);
+        spentCaseInChamber_ = false;
+        // This also covers an UNFIRED live round pulled out by opening the
+        // bolt: without this clear the projectile would reappear next step.
+        toggles_.roundChambered = false;
+        toggles_.caseExtracted = false;
+        toggles_.caseEjected = false;
+    }
+
+    if (result.cycleCompletedThisStep)
+    {
+        cycleFlash_ = 0.9f;
+    }
+}
+
+void Application::SpawnEjectedCase(const bool spent)
+{
+    EjectedCaseFx fx{};
+    fx.active = true;
+    fx.age = 0.0f;
+    fx.lifetime = 1.25f;
+    fx.position = {0.08f, 1.32f, 0.20f};
+    fx.velocity = {2.7f, 2.35f, 1.75f};
+    fx.spinDegrees = spent ? 12.0f : -18.0f;
+    fx.spinSpeedDegrees = spent ? 760.0f : -620.0f;
+    fx.spent = spent;
+    ejectedCase_ = fx;
+}
+
+void Application::UpdateEjectedCase(const float frameDelta)
+{
+    if (!ejectedCase_.active)
+    {
+        return;
+    }
+
+    ejectedCase_.age += frameDelta;
+    ejectedCase_.velocity.y -= 8.5f * frameDelta;
+    ejectedCase_.position.x += ejectedCase_.velocity.x * frameDelta;
+    ejectedCase_.position.y += ejectedCase_.velocity.y * frameDelta;
+    ejectedCase_.position.z += ejectedCase_.velocity.z * frameDelta;
+    ejectedCase_.spinDegrees += ejectedCase_.spinSpeedDegrees * frameDelta;
+
+    if (ejectedCase_.age >= ejectedCase_.lifetime || ejectedCase_.position.y < 0.08f)
+    {
+        ejectedCase_.active = false;
+    }
+}
+
+MechanismStepInput Application::BuildMechanismInput()
+{
+    UpdatePhysicalReadbacks();
+    ApplyTuningToPhysics();
+    // Limit edits may have rebuilt or tightened a constraint; read the new
+    // physical pose before handling pointer input and keys.
+    UpdatePhysicalReadbacks();
+    hammerTargetAngle_ = std::clamp(
+        hammerTargetAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
+
+    HandleBoltMouseDrag();
+    HandleHammerMouseDrag();
+
+    if (IsKeyPressed(KEY_R))
+    {
+        // One press loads one round, only into an empty chamber of an action
+        // that is not already in the middle of a firing cycle.
+        const FiringCycleState state = firingCycle_.GetState();
+        const bool canLoad = state == FiringCycleState::Empty
+            || state == FiringCycleState::Locked
+            || state == FiringCycleState::Cocked;
+        if (canLoad && !toggles_.roundChambered && !spentCaseInChamber_)
+        {
+            toggles_.roundChambered = true;
+        }
+    }
+    if (IsKeyPressed(KEY_B))
+    {
+        const bool moveRear =
+            boltPositionX_ > (tuning_.boltForwardX + tuning_.boltRearX) * 0.5f;
+        boltServoTargetX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
+        boltServoActive_ = boltPhysicsActive_;
+        boltServoMaxSpeed_ = kBoltSnapSpeed;
+        if (!boltPhysicsActive_)
+        {
+            boltPositionX_ = boltServoTargetX_;
+        }
+    }
+    if (IsKeyPressed(KEY_H))
+    {
+        // Snap the hammer to the opposite end as a debug shortcut. The
+        // dynamic hinge body is still driven through its angular servo.
+        hammerTargetAngle_ = hammerAngle_ >= tuning_.hammerCockThreshold
+            ? tuning_.hammerRestAngle
+            : tuning_.hammerCockedAngle;
+        hammerFalling_ = false;
+    }
+    if (IsKeyPressed(KEY_U))
+    {
+        toggles_.boltUnlocked = !toggles_.boltUnlocked;
+    }
+
+    const FiringCycleState state = firingCycle_.GetState();
+    if (IsKeyPressed(KEY_X) && state == FiringCycleState::Extracting)
+    {
+        // One press pulls the case out of the chamber.
+        toggles_.caseExtracted = true;
+    }
+    if (IsKeyPressed(KEY_E) && state == FiringCycleState::Ejecting)
+    {
+        // One press flings the extracted case out of the action.
+        toggles_.caseEjected = true;
+        toggles_.caseExtracted = false;
+    }
+
+    MechanismStepInput input{};
+    input.triggerPressed = IsKeyDown(KEY_T);
+    RefreshInputFromMechanism(input);
     return input;
 }
 
@@ -640,6 +893,8 @@ void Application::HandleHammerMouseDrag()
         && !boltDragging_)
     {
         hammerDragging_ = true;
+        hammerFalling_ = false;
+        hammerTargetAngle_ = hammerAngle_;
     }
 
     if (!hammerDragging_)
@@ -650,18 +905,24 @@ void Application::HandleHammerMouseDrag()
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
     {
         hammerDragging_ = false;
+        // Released before the sear notch: drive back to rest. Released after
+        // it: drive onto the cocked notch and hold there.
+        hammerTargetAngle_ = hammerTargetAngle_ >= tuning_.hammerCockThreshold
+            ? tuning_.hammerCockedAngle
+            : tuning_.hammerRestAngle;
         return;
     }
 
     // Pulling the thumb piece downward/rearward cocks the hammer
     const float deltaPixels = static_cast<float>(GetMouseDelta().y);
-    hammerAngle_ += deltaPixels * 0.012f;
-    hammerAngle_ = std::clamp(hammerAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
+    hammerTargetAngle_ += deltaPixels * 0.012f;
+    hammerTargetAngle_ = std::clamp(
+        hammerTargetAngle_, tuning_.hammerRestAngle, tuning_.hammerCockedAngle);
 
     // Snap to the cocked notch when past the threshold
-    if (hammerAngle_ >= tuning_.hammerCockThreshold)
+    if (hammerTargetAngle_ >= tuning_.hammerCockThreshold)
     {
-        hammerAngle_ = tuning_.hammerCockedAngle;
+        hammerTargetAngle_ = tuning_.hammerCockedAngle;
     }
 }
 
@@ -689,29 +950,27 @@ void Application::HandleBoltMouseDrag()
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && IsMouseOverBolt() && !hammerDragging_)
     {
         boltDragging_ = true;
-        boltServoActive_ = false;
+        boltServoActive_ = boltPhysicsActive_;
+        boltServoTargetX_ = boltPositionX_;
+        boltServoMaxSpeed_ = kBoltDragSpeed;
         previousMouseX_ = static_cast<float>(GetMouseX());
     }
 
     if (!boltDragging_)
     {
-        // Only the B-snap servo drives while idle; with gravity off and
-        // no damping there is nothing to hold against
-        if (boltPhysicsActive_ && boltServoActive_)
-        {
-            physicsWorld_.SetBodyServoTarget(
-                boltBodyHandle_, boltServoTargetX_, 3.0f);
-            if (std::abs(boltPositionX_ - boltServoTargetX_) <= 0.005f)
-            {
-                boltServoActive_ = false;
-            }
-        }
         return;
     }
 
     if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
     {
         boltDragging_ = false;
+        boltServoActive_ = false;
+        if (boltPhysicsActive_)
+        {
+            // Releasing the handle stops the slide where it is; it does not
+            // coast to the originally queued servo target.
+            physicsWorld_.StopBody(boltBodyHandle_);
+        }
         return;
     }
 
@@ -740,8 +999,9 @@ void Application::HandleBoltMouseDrag()
             toggles_.boltLocked
             && boltPositionX_ >= tuning_.boltForwardThreshold
             && targetX < boltPositionX_;
-        const float maxSpeed = heldByLock ? 0.35f : 2.5f;
-        physicsWorld_.SetBodyServoTarget(boltBodyHandle_, targetX, maxSpeed);
+        boltServoTargetX_ = targetX;
+        boltServoActive_ = true;
+        boltServoMaxSpeed_ = heldByLock ? kBoltLockedDragSpeed : kBoltDragSpeed;
     }
     else
     {

@@ -25,7 +25,10 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Constraints/Constraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -35,6 +38,10 @@ namespace gunforge
 
 namespace
 {
+
+// Handles are (Jolt index + sequence number) + 1. The highest valid raw
+// BodyID has the broadphase bit clear, so valid handles never exceed this.
+constexpr unsigned int kMaxBodyHandle = 0x80000000u;
 
 void TraceImpl(const char* format, ...)
 {
@@ -128,7 +135,11 @@ class ObjectLayerPairFilter final : public JPH::ObjectLayerPairFilter
 public:
     bool ShouldCollide(const JPH::ObjectLayer object1, const JPH::ObjectLayer object2) const override
     {
-        return object1 != object2 || object1 == Layers::Moving;
+        // Mechanism parts are kinematically linked to the frame and must not
+        // fight each other through contact constraints. Moving bodies only
+        // collide with the non-moving world; moving-vs-moving is reserved for
+        // future loose parts, which are not simulated yet.
+        return (object1 == Layers::Moving) != (object2 == Layers::Moving);
     }
 };
 
@@ -141,17 +152,68 @@ struct PhysicsWorld::Impl
         , jobSystem(
               JPH::cMaxPhysicsJobs,
               JPH::cMaxPhysicsBarriers,
-              static_cast<int>(std::max(1u, std::thread::hardware_concurrency()) - 1))
+              std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1))
     {
+    }
+
+    struct JointBinding
+    {
+        JPH::BodyID bodyId;
+        JPH::Ref<JPH::Constraint> constraint;
+        bool isSlider = false;
+        // World-space X where the slider's zero position lives.
+        float referenceX = 0.0f;
+        // Absolute angle represented by the hinge's zero angle.
+        float referenceAngle = 0.0f;
+    };
+
+    [[nodiscard]] JointBinding* FindJoint(const unsigned int handle)
+    {
+        if (handle == 0)
+        {
+            return nullptr;
+        }
+
+        const JPH::BodyID bodyId(handle - 1);
+        for (JointBinding& binding : joints)
+        {
+            if (binding.bodyId == bodyId)
+            {
+                return &binding;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] const JointBinding* FindJoint(const unsigned int handle) const
+    {
+        if (handle == 0)
+        {
+            return nullptr;
+        }
+
+        const JPH::BodyID bodyId(handle - 1);
+        for (const JointBinding& binding : joints)
+        {
+            if (binding.bodyId == bodyId)
+            {
+                return &binding;
+            }
+        }
+        return nullptr;
     }
 
     JPH::TempAllocatorImpl tempAllocator;
     JPH::JobSystemThreadPool jobSystem;
     JPH::PhysicsSystem physicsSystem;
 
-    // Owned by us (PhysicsSystem does not own constraints); declared after
-    // physicsSystem so they are destroyed before it.
-    std::vector<JPH::RefConst<JPH::Constraint>> constraints;
+    // Hidden static body that anchors both mechanism constraints. Its shape
+    // sits far from the workbench and never participates in visible gameplay.
+    JPH::BodyID anchorBodyId;
+
+    // PhysicsSystem does not own constraints. These references are declared
+    // after physicsSystem so they are released before it shuts down.
+    std::vector<JointBinding> joints;
 
     BroadPhaseLayerInterface broadPhaseLayerInterface{};
     ObjectVsBroadPhaseLayerFilter objectVsBroadPhaseLayerFilter{};
@@ -196,6 +258,22 @@ bool PhysicsWorld::Initialize(const Settings& settings)
     impl_->physicsSystem.OptimizeBroadPhase();
 
     initialized_ = true;
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    const JPH::BodyCreationSettings anchorSettings(
+        new JPH::BoxShape(JPH::Vec3::sReplicate(0.01f)),
+        JPH::RVec3(0.0f, -1000.0f, 0.0f),
+        JPH::Quat::sIdentity(),
+        JPH::EMotionType::Static,
+        Layers::NonMoving);
+    JPH::Body* anchorBody = bodyInterface.CreateBody(anchorSettings);
+    if (anchorBody == nullptr)
+    {
+        Shutdown();
+        return false;
+    }
+    impl_->anchorBodyId = anchorBody->GetID();
+    bodyInterface.AddBody(impl_->anchorBodyId, JPH::EActivation::DontActivate);
     return true;
 }
 
@@ -255,16 +333,18 @@ bool PhysicsWorld::CreateBoltBody(
     const float mass,
     unsigned int& outHandle)
 {
-    if (!initialized_)
+    outHandle = 0;
+    if (!initialized_ || maxX <= minX || halfY <= 0.0f || halfZ <= 0.0f || mass <= 0.0f)
     {
         return false;
     }
 
+    const float clampedStartX = std::clamp(startX, minX, maxX);
     JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
 
     JPH::BodyCreationSettings bodySettings(
         new JPH::BoxShape(JPH::Vec3(0.225f, halfY, halfZ)),
-        JPH::Vec3(startX, 1.0f, 0.0f),
+        JPH::RVec3(clampedStartX, 1.0f, 0.0f),
         JPH::Quat::sIdentity(),
         JPH::EMotionType::Dynamic,
         Layers::Moving);
@@ -272,33 +352,174 @@ bool PhysicsWorld::CreateBoltBody(
     bodySettings.mOverrideMassProperties =
         JPH::EOverrideMassProperties::CalculateInertia;
     bodySettings.mMassPropertiesOverride.mMass = mass;
+    bodySettings.mAllowSleeping = false;
 
     JPH::Body* body = bodyInterface.CreateBody(bodySettings);
     if (body == nullptr)
     {
         return false;
     }
-    bodyInterface.AddBody(body->GetID(), JPH::EActivation::Activate);
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, JPH::EActivation::Activate);
 
-    // NOTE: a slider constraint against the fixed body is intentionally not
-    // used here - travel limits are enforced by clamping the servo target,
-    // which keeps the velocity-driven interaction reliable.
-    (void)minX;
-    (void)maxX;
+    // The slider fixes Y/Z translation and all rotation. Its zero is placed at
+    // the bolt's start position, hence the limits are relative displacements.
+    JPH::SliderConstraintSettings sliderSettings;
+    sliderSettings.mAutoDetectPoint = true;
+    sliderSettings.SetSliderAxis(JPH::Vec3::sAxisX());
+    sliderSettings.mLimitsMin = minX - clampedStartX;
+    sliderSettings.mLimitsMax = maxX - clampedStartX;
 
-    outHandle = body->GetID().GetIndexAndSequenceNumber() + 1;
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {impl_->anchorBodyId, bodyId};
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* anchorBody = bodyLocks.GetBody(0);
+        JPH::Body* boltBody = bodyLocks.GetBody(1);
+        if (anchorBody != nullptr && boltBody != nullptr)
+        {
+            rawConstraint = sliderSettings.Create(*anchorBody, *boltBody);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        bodyInterface.RemoveBody(bodyId);
+        bodyInterface.DestroyBody(bodyId);
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+
+    Impl::JointBinding binding;
+    binding.bodyId = bodyId;
+    binding.constraint = rawConstraint;
+    binding.isSlider = true;
+    binding.referenceX = clampedStartX;
+    impl_->joints.push_back(std::move(binding));
+
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::CreateHammerBody(
+    const float pivotX,
+    const float pivotY,
+    const float length,
+    const float halfHeight,
+    const float halfDepth,
+    const float mass,
+    const float initialAngle,
+    const float minAngle,
+    const float maxAngle,
+    unsigned int& outHandle)
+{
+    outHandle = 0;
+    if (!initialized_ || length <= 0.0f || halfHeight <= 0.0f || halfDepth <= 0.0f
+        || mass <= 0.0f)
+    {
+        return false;
+    }
+
+    // Jolt hinge limits must straddle zero. Here zero is the hinge's initial
+    // relative orientation, so check the range against the initial angle and
+    // keep the relative limits inside [-pi, pi].
+    const float relativeMin = minAngle - initialAngle;
+    const float relativeMax = maxAngle - initialAngle;
+    if (relativeMin > 0.0f || relativeMax < 0.0f
+        || relativeMin < -JPH::JPH_PI || relativeMax > JPH::JPH_PI)
+    {
+        return false;
+    }
+
+    const JPH::Quat initialRotation = JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), initialAngle);
+    const JPH::Vec3 pivotOffset = initialRotation * JPH::Vec3(length * 0.5f, 0.0f, 0.0f);
+    const JPH::RVec3 center(
+        static_cast<float>(pivotX) + pivotOffset.GetX(),
+        static_cast<float>(pivotY) + pivotOffset.GetY(),
+        pivotOffset.GetZ());
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::BodyCreationSettings bodySettings(
+        new JPH::BoxShape(JPH::Vec3(length * 0.5f, halfHeight, halfDepth)),
+        center,
+        initialRotation,
+        JPH::EMotionType::Dynamic,
+        Layers::Moving);
+    bodySettings.mGravityFactor = 0.0f;
+    bodySettings.mOverrideMassProperties =
+        JPH::EOverrideMassProperties::CalculateInertia;
+    bodySettings.mMassPropertiesOverride.mMass = mass;
+    bodySettings.mAllowSleeping = false;
+
+    JPH::Body* body = bodyInterface.CreateBody(bodySettings);
+    if (body == nullptr)
+    {
+        return false;
+    }
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, JPH::EActivation::Activate);
+
+    JPH::HingeConstraintSettings hingeSettings;
+    hingeSettings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    hingeSettings.mPoint1 = hingeSettings.mPoint2 = JPH::RVec3(pivotX, pivotY, 0.0f);
+    hingeSettings.mHingeAxis1 = hingeSettings.mHingeAxis2 = JPH::Vec3::sAxisZ();
+    hingeSettings.mNormalAxis1 = hingeSettings.mNormalAxis2 = JPH::Vec3::sAxisX();
+    hingeSettings.mLimitsMin = relativeMin;
+    hingeSettings.mLimitsMax = relativeMax;
+    hingeSettings.mMaxFrictionTorque = 0.0f;
+    hingeSettings.mMotorSettings.SetTorqueLimit(std::max(50.0f, mass * 400.0f));
+
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {impl_->anchorBodyId, bodyId};
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* anchorBody = bodyLocks.GetBody(0);
+        JPH::Body* hammerBody = bodyLocks.GetBody(1);
+        if (anchorBody != nullptr && hammerBody != nullptr)
+        {
+            rawConstraint = hingeSettings.Create(*anchorBody, *hammerBody);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        bodyInterface.RemoveBody(bodyId);
+        bodyInterface.DestroyBody(bodyId);
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+
+    Impl::JointBinding binding;
+    binding.bodyId = bodyId;
+    binding.constraint = rawConstraint;
+    binding.isSlider = false;
+    binding.referenceAngle = initialAngle;
+    impl_->joints.push_back(std::move(binding));
+
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
     return true;
 }
 
 void PhysicsWorld::ReleaseBody(const unsigned int handle)
 {
-    if (!initialized_ || handle == 0)
+    if (!initialized_ || handle == 0 || handle > kMaxBodyHandle)
     {
         return;
     }
 
     const JPH::BodyID bodyId(handle - 1);
     JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+
+    const auto binding = std::find_if(
+        impl_->joints.begin(),
+        impl_->joints.end(),
+        [&](const Impl::JointBinding& candidate) { return candidate.bodyId == bodyId; });
+    if (binding != impl_->joints.end())
+    {
+        impl_->physicsSystem.RemoveConstraint(binding->constraint);
+        impl_->joints.erase(binding);
+    }
+
     if (bodyInterface.IsAdded(bodyId))
     {
         bodyInterface.RemoveBody(bodyId);
@@ -308,7 +529,7 @@ void PhysicsWorld::ReleaseBody(const unsigned int handle)
 
 bool PhysicsWorld::IsValidBody(const unsigned int handle) const
 {
-    if (!initialized_ || handle == 0)
+    if (!initialized_ || handle == 0 || handle > kMaxBodyHandle)
     {
         return false;
     }
@@ -370,9 +591,158 @@ float PhysicsWorld::GetBodyVelocityX(const unsigned int handle) const
     return lock.GetBody().GetLinearVelocity().GetX();
 }
 
+bool PhysicsWorld::GetBodyPosition(
+    const unsigned int handle,
+    float& outX,
+    float& outY,
+    float& outZ) const
+{
+    outX = 0.0f;
+    outY = 0.0f;
+    outZ = 0.0f;
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    const JPH::BodyLockRead lock(
+        impl_->physicsSystem.GetBodyLockInterface(),
+        JPH::BodyID(handle - 1));
+    if (!lock.Succeeded())
+    {
+        return false;
+    }
+
+    const JPH::RVec3 position = lock.GetBody().GetPosition();
+    outX = position.GetX();
+    outY = position.GetY();
+    outZ = position.GetZ();
+    return true;
+}
+
+float PhysicsWorld::GetBodyAngleZ(const unsigned int handle) const
+{
+    if (!IsValidBody(handle))
+    {
+        return 0.0f;
+    }
+
+    const JPH::BodyLockRead lock(
+        impl_->physicsSystem.GetBodyLockInterface(),
+        JPH::BodyID(handle - 1));
+    if (!lock.Succeeded())
+    {
+        return 0.0f;
+    }
+
+    return lock.GetBody().GetRotation().GetRotationAngle(JPH::Vec3::sAxisZ());
+}
+
 float PhysicsWorld::GetSimulatedTime() const
 {
     return simulatedTime_;
+}
+
+bool PhysicsWorld::SetBoltLimits(
+    const unsigned int handle,
+    const float minX,
+    const float maxX)
+{
+    if (!IsValidBody(handle) || maxX <= minX)
+    {
+        return false;
+    }
+
+    Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr || !binding->isSlider)
+    {
+        return false;
+    }
+
+    auto* slider = static_cast<JPH::SliderConstraint*>(binding->constraint.GetPtr());
+    const float anchor = binding->referenceX;
+    if (minX <= anchor && anchor <= maxX)
+    {
+        slider->SetLimits(minX - anchor, maxX - anchor);
+        return true;
+    }
+
+    // The new travel range no longer covers the constraint's zero position.
+    // Rebuild the slider at the (clamped) current bolt position. This is the
+    // same strategy the editor uses when a tuned dimension crosses its anchor.
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    if (!GetBodyPosition(handle, x, y, z))
+    {
+        return false;
+    }
+    const float newAnchor = std::clamp(x, minX, maxX);
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    const JPH::BodyID bodyId = binding->bodyId;
+
+    impl_->physicsSystem.RemoveConstraint(slider);
+    bodyInterface.SetLinearVelocity(bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetAngularVelocity(bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetPositionAndRotation(
+        bodyId,
+        JPH::RVec3(newAnchor, y, z),
+        JPH::Quat::sIdentity(),
+        JPH::EActivation::Activate);
+
+    JPH::SliderConstraintSettings settings;
+    settings.mAutoDetectPoint = true;
+    settings.SetSliderAxis(JPH::Vec3::sAxisX());
+    settings.mLimitsMin = minX - newAnchor;
+    settings.mLimitsMax = maxX - newAnchor;
+
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {impl_->anchorBodyId, bodyId};
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* anchorBody = bodyLocks.GetBody(0);
+        JPH::Body* boltBody = bodyLocks.GetBody(1);
+        if (anchorBody != nullptr && boltBody != nullptr)
+        {
+            rawConstraint = settings.Create(*anchorBody, *boltBody);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+    binding->constraint = rawConstraint;
+    binding->referenceX = newAnchor;
+    return true;
+}
+
+bool PhysicsWorld::SetHammerLimits(
+    const unsigned int handle,
+    const float minAngle,
+    const float maxAngle)
+{
+    if (!IsValidBody(handle) || maxAngle <= minAngle)
+    {
+        return false;
+    }
+
+    Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr || binding->isSlider)
+    {
+        return false;
+    }
+
+    auto* hinge = static_cast<JPH::HingeConstraint*>(binding->constraint.GetPtr());
+    // The reference (zero) angle must remain inside the limits. Widen toward
+    // zero rather than rejecting an editor range that shifted to one side.
+    const float relativeMin = std::min(0.0f, minAngle - binding->referenceAngle);
+    const float relativeMax = std::max(0.0f, maxAngle - binding->referenceAngle);
+    hinge->SetLimits(
+        std::clamp(relativeMin, -JPH::JPH_PI, 0.0f),
+        std::clamp(relativeMax, 0.0f, JPH::JPH_PI));
+    return true;
 }
 
 bool PhysicsWorld::SetBodyServoTarget(
@@ -385,11 +755,25 @@ bool PhysicsWorld::SetBodyServoTarget(
         return false;
     }
 
-    const JPH::BodyID bodyId(handle - 1);
-    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    const Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr || !binding->isSlider)
+    {
+        return false;
+    }
 
+    const auto* slider =
+        static_cast<const JPH::SliderConstraint*>(binding->constraint.GetPtr());
+    const float clampedTarget = std::clamp(
+        targetX,
+        binding->referenceX + slider->GetLimitsMin(),
+        binding->referenceX + slider->GetLimitsMax());
     const float currentX = GetBodyPositionX(handle);
-    const float desired = std::clamp((targetX - currentX) * 10.0f, -maxSpeed, maxSpeed);
+    const float safeMaxSpeed = std::max(0.0f, maxSpeed);
+    const float desired = std::clamp(
+        (clampedTarget - currentX) * 10.0f, -safeMaxSpeed, safeMaxSpeed);
+
+    const JPH::BodyID bodyId = binding->bodyId;
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
 
     if (!bodyInterface.IsActive(bodyId))
     {
@@ -402,6 +786,69 @@ bool PhysicsWorld::SetBodyServoTarget(
     // Verify: this Jolt version's SetLinearVelocity returns void, so read
     // the velocity back to confirm the write stuck
     return std::abs(bodyInterface.GetLinearVelocity(bodyId).GetX() - desired) < 0.01f;
+}
+
+bool PhysicsWorld::SetHammerServoTarget(
+    const unsigned int handle,
+    const float targetAngle,
+    const float maxAngularSpeed)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr || binding->isSlider)
+    {
+        return false;
+    }
+
+    auto* hinge = static_cast<JPH::HingeConstraint*>(binding->constraint.GetPtr());
+    const float relativeTarget = std::clamp(
+        targetAngle - binding->referenceAngle,
+        hinge->GetLimitsMin(),
+        hinge->GetLimitsMax());
+    const float currentAngle = GetBodyAngleZ(handle) - binding->referenceAngle;
+    const float safeMaxSpeed = std::max(0.0f, maxAngularSpeed);
+    const float desiredAngularSpeed = std::clamp(
+        (relativeTarget - currentAngle) * 14.0f,
+        -safeMaxSpeed,
+        safeMaxSpeed);
+
+    hinge->SetMotorState(JPH::EMotorState::Velocity);
+    hinge->SetTargetAngularVelocity(desiredAngularSpeed);
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    if (!bodyInterface.IsActive(binding->bodyId))
+    {
+        bodyInterface.ActivateBody(binding->bodyId);
+    }
+    return true;
+}
+
+bool PhysicsWorld::StopBody(const unsigned int handle)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr)
+    {
+        return false;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.SetLinearVelocity(binding->bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetAngularVelocity(binding->bodyId, JPH::Vec3::sZero());
+    if (!binding->isSlider)
+    {
+        static_cast<JPH::HingeConstraint*>(binding->constraint.GetPtr())
+            ->SetMotorState(JPH::EMotorState::Off);
+    }
+    return true;
 }
 
 } // namespace gunforge

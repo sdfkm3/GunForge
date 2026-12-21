@@ -1,7 +1,38 @@
 #include <exception>
 #include <iostream>
+#include <string>
 
 #include "app/Application.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+// raylib and the Windows SDK both expose CloseWindow/ShowCursor with
+// different signatures. Rename the SDK declarations while windows.h is
+// parsed; only MessageBoxA is used here.
+#define CloseWindow CloseWindowWin32
+#define ShowCursor ShowCursorWin32
+#include <windows.h>
+#undef ShowCursor
+#undef CloseWindow
+#endif
+
+namespace
+{
+void ReportFailure(const char* message)
+{
+    std::cerr << message << '\n';
+#ifdef _WIN32
+    // GunForge is built as a GUI-subsystem executable, so there is no console
+    // to show a startup failure. Surface it in a small native dialog instead.
+    MessageBoxA(nullptr, message, "GunForge", MB_OK | MB_ICONERROR);
+#endif
+}
+}
 
 int main()
 {
@@ -12,7 +43,7 @@ int main()
 
         if (!application.Initialize(settings))
         {
-            std::cerr << "Failed to initialize GunForge.\n";
+            ReportFailure("Failed to initialize GunForge. Check that the assets folder is next to the executable.");
             return 1;
         }
 
@@ -22,7 +53,8 @@ int main()
     }
     catch (const std::exception& error)
     {
-        std::cerr << "Fatal error: " << error.what() << '\n';
+        const std::string message = std::string("Fatal error: ") + error.what();
+        ReportFailure(message.c_str());
         return 1;
     }
 }

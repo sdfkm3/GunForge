@@ -36,7 +36,25 @@ private:
         bool caseEjected = false;
     };
 
+    struct EjectedCaseFx
+    {
+        bool active = false;
+        float age = 0.0f;
+        float lifetime = 1.2f;
+        Vector3 position{};
+        Vector3 velocity{};
+        float spinDegrees = 0.0f;
+        float spinSpeedDegrees = 0.0f;
+        bool spent = true;
+    };
+
     MechanismStepInput BuildMechanismInput();
+    void RefreshInputFromMechanism(MechanismStepInput& input);
+    void UpdatePhysicalReadbacks();
+    void ApplyTuningToPhysics();
+    void HandleMechanismResult(const MechanismStepResult& result);
+    void UpdateEjectedCase(float frameDelta);
+    void SpawnEjectedCase(bool spent);
     void HandleBoltMouseDrag();
     void HandleHammerMouseDrag();
     void UpdateCameraOrbit();
@@ -59,7 +77,10 @@ private:
     unsigned int boltBodyHandle_ = 0;
     bool boltPhysicsActive_ = false;
     float boltServoTargetX_ = 0.0f;
+    float boltServoMaxSpeed_ = 0.0f;
     bool boltServoActive_ = false;
+    unsigned int hammerBodyHandle_ = 0;
+    bool hammerPhysicsActive_ = false;
     Font chineseFont_{};
     bool chineseFontLoaded_ = false;
     float cameraYaw_ = 0.708f;
@@ -70,8 +91,15 @@ private:
     bool boltDragging_ = false;
     float previousMouseX_ = 0.0f;
     float hammerAngle_ = -0.35f;
+    float hammerReferenceAngle_ = -0.35f;
+    float hammerTargetAngle_ = -0.35f;
     bool hammerDragging_ = false;
     bool hammerFalling_ = false;
+    bool spentCaseInChamber_ = false;
+    EjectedCaseFx ejectedCase_{};
+    float firedFlash_ = 0.0f;
+    float cycleFlash_ = 0.0f;
+    bool lastFireWasLive_ = false;
     float physicsAccumulator_ = 0.0f;
 };
 

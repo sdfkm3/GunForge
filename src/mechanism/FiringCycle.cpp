@@ -41,15 +41,28 @@ void FiringCycle::Reset()
     timeInState_ = 0.0f;
     completedCycles_ = 0;
     roundFired_ = false;
+    triggerLatched_ = false;
+    hammerNeedsReset_ = false;
 }
 
 MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const float deltaSeconds)
 {
-    timeInState_ += deltaSeconds;
+    timeInState_ += deltaSeconds > 0.0f ? deltaSeconds : 0.0f;
 
     MechanismStepResult result{};
     result.state = state_;
     result.timeInState = timeInState_;
+
+    // These two latches describe physical state that has returned to rest,
+    // not just an event: release the trigger and re-arm the hammer reset.
+    if (!input.triggerPressed)
+    {
+        triggerLatched_ = false;
+    }
+    if (!input.hammerCocked)
+    {
+        hammerNeedsReset_ = false;
+    }
 
     switch (state_)
     {
@@ -92,22 +105,32 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
         {
             EnterState(FiringCycleState::Unlocking);
         }
-        else if (input.hammerCocked)
+        else if (input.hammerCocked && !triggerLatched_ && !hammerNeedsReset_)
         {
+            // A hammer that is still being held at the cocked notch after a
+            // fall is ignored until it has been seen down (reset).
             EnterState(FiringCycleState::Cocked);
         }
         break;
 
     case FiringCycleState::Cocked:
-        if (!input.hammerCocked)
+        if (!input.boltLocked)
+        {
+            // A cocked hammer does not prevent the bolt from being opened.
+            EnterState(FiringCycleState::Unlocking);
+        }
+        else if (!input.hammerCocked)
         {
             EnterState(FiringCycleState::Locked);
         }
-        else if (input.triggerPressed)
+        else if (input.triggerPressed && !triggerLatched_)
         {
             // The hammer always falls; only a chambered round goes off
             result.firedThisStep = true;
-            roundFired_ = input.roundChambered;
+            result.liveRoundFiredThisStep = input.roundChambered;
+            roundFired_ = result.liveRoundFiredThisStep;
+            triggerLatched_ = true;
+            hammerNeedsReset_ = true;
             EnterState(FiringCycleState::Firing);
         }
         break;
@@ -130,7 +153,15 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
     case FiringCycleState::Unlocking:
         if (input.boltUnlocked)
         {
-            EnterState(FiringCycleState::Extracting);
+            if (roundFired_ || input.roundChambered)
+            {
+                EnterState(FiringCycleState::Extracting);
+            }
+            else
+            {
+                // An empty action opens without going through extract/eject.
+                EnterState(FiringCycleState::Empty);
+            }
         }
         break;
 
@@ -145,6 +176,7 @@ MechanismStepResult FiringCycle::Update(const MechanismStepInput& input, const f
         if (input.caseEjected)
         {
             EnterState(FiringCycleState::Empty);
+            result.caseEjectedThisStep = true;
             // Only a round that actually went off completes a firing cycle;
             // an unfired round pulled out by opening the bolt does not count
             if (roundFired_)

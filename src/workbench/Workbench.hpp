@@ -19,6 +19,7 @@ public:
 
 private:
     bool initialized_ = false;
+    bool firstDraw_ = true;
 };
 
 } // namespace gunforge

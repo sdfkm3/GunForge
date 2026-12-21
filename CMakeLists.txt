@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(GunForge VERSION 0.1.0 LANGUAGES CXX)
+project(GunForge VERSION 0.0.3 LANGUAGES CXX)
 
 option(GUNFORGE_BUILD_TESTS "Build GunForge tests" ON)
 option(GUNFORGE_ENABLE_IMGUI "Enable the Dear ImGui workbench" ON)
@@ -79,6 +79,16 @@ add_executable(GunForge
 target_include_directories(GunForge PRIVATE src)
 target_link_libraries(GunForge PRIVATE raylib Jolt)
 
+# The playable prototype is a GUI application: do not leave a second console
+# window behind when it is launched from Explorer. On MSVC main() stays the
+# entry point via the C runtime's GUI-subsystem startup stub.
+if(WIN32)
+    set_target_properties(GunForge PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(MSVC)
+        target_link_options(GunForge PRIVATE "/ENTRY:mainCRTStartup")
+    endif()
+endif()
+
 target_compile_definitions(GunForge PRIVATE
     GUNFORGE_ENABLE_IMGUI=$<BOOL:${GUNFORGE_ENABLE_IMGUI}>
 )
@@ -142,4 +152,19 @@ if(GUNFORGE_BUILD_TESTS)
     endif()
 
     add_test(NAME FiringCycle COMMAND GunForgeTests)
+
+    add_executable(GunForgePhysicsTests
+        tests/PhysicsWorldTests.cpp
+        src/physics/PhysicsWorld.cpp
+    )
+    target_include_directories(GunForgePhysicsTests PRIVATE src)
+    target_link_libraries(GunForgePhysicsTests PRIVATE Jolt)
+    target_compile_features(GunForgePhysicsTests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(GunForgePhysicsTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgePhysicsTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME PhysicsConstraints COMMAND GunForgePhysicsTests)
 endif()

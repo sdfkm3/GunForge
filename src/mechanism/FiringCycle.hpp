@@ -34,7 +34,12 @@ struct MechanismStepInput
 struct MechanismStepResult
 {
     FiringCycleState state = FiringCycleState::Empty;
+    // True whenever the hammer drops, including a dry fire.
     bool firedThisStep = false;
+    // True only when the hammer dropped on a chambered live round.
+    bool liveRoundFiredThisStep = false;
+    // True once a case (spent or unfired) has left the action.
+    bool caseEjectedThisStep = false;
     bool cycleCompletedThisStep = false;
     float timeInState = 0.0f;
 };
@@ -57,6 +62,12 @@ private:
     float timeInState_ = 0.0f;
     unsigned int completedCycles_ = 0;
     bool roundFired_ = false; // the chambered round actually went off
+    // A held trigger must be released before it can drop the hammer again.
+    bool triggerLatched_ = false;
+    // After a hammer fall the hammer has to be observed down/recocked before
+    // another Cocked transition is allowed. This models a disconnector and
+    // keeps stale inputs from producing a second shot on the same release.
+    bool hammerNeedsReset_ = false;
 };
 
 } // namespace gunforge
