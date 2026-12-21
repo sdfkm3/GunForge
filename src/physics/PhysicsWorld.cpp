@@ -333,8 +333,22 @@ bool PhysicsWorld::CreateBoltBody(
     const float mass,
     unsigned int& outHandle)
 {
+    return CreateSliderBody(startX, minX, maxX, 0.225f, halfY, halfZ, mass, outHandle);
+}
+
+bool PhysicsWorld::CreateSliderBody(
+    const float startX,
+    const float minX,
+    const float maxX,
+    const float halfX,
+    const float halfY,
+    const float halfZ,
+    const float mass,
+    unsigned int& outHandle)
+{
     outHandle = 0;
-    if (!initialized_ || maxX <= minX || halfY <= 0.0f || halfZ <= 0.0f || mass <= 0.0f)
+    if (!initialized_ || maxX <= minX || halfX <= 0.0f || halfY <= 0.0f
+        || halfZ <= 0.0f || mass <= 0.0f)
     {
         return false;
     }
@@ -343,7 +357,7 @@ bool PhysicsWorld::CreateBoltBody(
     JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
 
     JPH::BodyCreationSettings bodySettings(
-        new JPH::BoxShape(JPH::Vec3(0.225f, halfY, halfZ)),
+        new JPH::BoxShape(JPH::Vec3(halfX, halfY, halfZ)),
         JPH::RVec3(clampedStartX, 1.0f, 0.0f),
         JPH::Quat::sIdentity(),
         JPH::EMotionType::Dynamic,
@@ -638,6 +652,24 @@ float PhysicsWorld::GetBodyAngleZ(const unsigned int handle) const
     return lock.GetBody().GetRotation().GetRotationAngle(JPH::Vec3::sAxisZ());
 }
 
+float PhysicsWorld::GetBodyAngularVelocityZ(const unsigned int handle) const
+{
+    if (!IsValidBody(handle))
+    {
+        return 0.0f;
+    }
+
+    const JPH::BodyLockRead lock(
+        impl_->physicsSystem.GetBodyLockInterface(),
+        JPH::BodyID(handle - 1));
+    if (!lock.Succeeded())
+    {
+        return 0.0f;
+    }
+
+    return lock.GetBody().GetAngularVelocity().GetZ();
+}
+
 float PhysicsWorld::GetSimulatedTime() const
 {
     return simulatedTime_;
@@ -745,6 +777,40 @@ bool PhysicsWorld::SetHammerLimits(
     return true;
 }
 
+bool PhysicsWorld::SetBodyPositionX(const unsigned int handle, const float x)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    const Impl::JointBinding* binding = impl_->FindJoint(handle);
+    if (binding == nullptr || !binding->isSlider)
+    {
+        return false;
+    }
+
+    const auto* slider =
+        static_cast<const JPH::SliderConstraint*>(binding->constraint.GetPtr());
+    const float clampedX = std::clamp(
+        x,
+        binding->referenceX + slider->GetLimitsMin(),
+        binding->referenceX + slider->GetLimitsMax());
+
+    float currentX = 0.0f;
+    float y = 1.0f;
+    float z = 0.0f;
+    (void)GetBodyPosition(handle, currentX, y, z);
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.SetLinearVelocity(binding->bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetAngularVelocity(binding->bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetPosition(
+        binding->bodyId,
+        JPH::RVec3(clampedX, y, z),
+        JPH::EActivation::Activate);
+    return true;
+}
+
 bool PhysicsWorld::SetBodyServoTarget(
     const unsigned int handle,
     const float targetX,
@@ -848,6 +914,50 @@ bool PhysicsWorld::StopBody(const unsigned int handle)
         static_cast<JPH::HingeConstraint*>(binding->constraint.GetPtr())
             ->SetMotorState(JPH::EMotorState::Off);
     }
+    return true;
+}
+
+bool PhysicsWorld::AddBodyTorqueZ(const unsigned int handle, const float torque)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddTorque(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(0.0f, 0.0f, torque),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::AddBodyForceX(const unsigned int handle, const float force)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddForce(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(force, 0.0f, 0.0f),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::AddBodyImpulseX(const unsigned int handle, const float impulse)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddImpulse(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(impulse, 0.0f, 0.0f));
     return true;
 }
 

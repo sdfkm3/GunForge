@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <vector>
 
 #include "raylib.h"
 #include "rlgl.h"
+#include "modules/HammerPlayback.hpp"
 #include "render/MechanismColors.hpp"
 
 namespace gunforge
@@ -41,6 +44,9 @@ constexpr float kChamberCenterX = 0.25f;
 constexpr float kHammerGrabProxyX = -1.75f;
 constexpr float kHammerGrabProxyY = 1.0f;
 constexpr float kHammerProxyHalfGrabPixels = 34.0f;
+constexpr HammerDesign kDefaultHammerDesign{};
+constexpr BoltGroupDesign kDefaultBoltGroupDesign{};
+constexpr TriggerDesign kDefaultTriggerDesign{};
 
 Color GetStateColor(const FiringCycleState state)
 {
@@ -69,6 +75,20 @@ Color GetStateColor(const FiringCycleState state)
     return WHITE;
 }
 
+[[nodiscard]] bool IsStableCycleState(const FiringCycleState state)
+{
+    return state == FiringCycleState::Empty
+        || state == FiringCycleState::Locked
+        || state == FiringCycleState::Cocked;
+}
+
+[[nodiscard]] std::string FormatPackageHash(const std::uint32_t hash)
+{
+    char buffer[16]{};
+    std::snprintf(buffer, sizeof(buffer), "0x%08X", hash);
+    return buffer;
+}
+
 // Loads Noto Sans SC restricted to the codepoints the HUD actually uses,
 // so the atlas stays small. Falls back to an unloaded (zero) Font.
 Font LoadChineseHudFont()
@@ -80,6 +100,10 @@ Font LoadChineseHudFont()
         "击发：实弹",
         "击发：空击",
         "循环 +1",
+        "击锤：行为包装配（碰撞盒）",
+        "击锤：实时 Jolt 铰链",
+        "枪机：行为包装配（含撞针）",
+        "枪机：实时 Jolt 滑块",
         "未知",
         "空仓",
         "进弹",
@@ -90,8 +114,8 @@ Font LoadChineseHudFont()
         "开锁",
         "抽壳",
         "抛壳",
-        "右键 环绕 | 滚轮 缩放 | 左键 拖枪机 / 扳击锤 | B 枪机换端"
-        " | R 装弹 | 按住 T 扣扳机 | H 击锤换端 | X 抽壳 | E 抛壳 | U 强制开锁",
+        "右键 环绕 | 滚轮 缩放 | 左键 拖枪机(实时模式) | B 枪机换端"
+        " | R 装弹 | 按住 T 扣扳机 | H 击锤切换 | X 抽壳 | E 抛壳 | U 强制开锁",
         "完成一次击发循环",
         "实弹",
         "空击",
@@ -135,6 +159,20 @@ Font LoadChineseHudFont()
 
     return Font{};
 }
+
+void DrawCollisionBoxWireframe(const CollisionBox& box, const Color color)
+{
+    rlPushMatrix();
+    rlTranslatef(box.centerX, box.centerY, box.centerZ);
+    rlRotatef(box.rotationZ * RAD2DEG, 0.0f, 0.0f, 1.0f);
+    DrawCubeWires(
+        {0.0f, 0.0f, 0.0f},
+        box.halfX * 2.0f,
+        box.halfY * 2.0f,
+        box.halfZ * 2.0f,
+        color);
+    rlPopMatrix();
+}
 }
 
 bool Application::Initialize(const AppSettings& settings)
@@ -143,6 +181,10 @@ bool Application::Initialize(const AppSettings& settings)
 
     SetTraceLogLevel(LOG_ALL);
     InitWindow(settings_.windowWidth, settings_.windowHeight, settings_.windowTitle);
+    // Esc is handled by the shell: it closes the studio overlay or exits the
+    // prototype. Raylib's default exit key would otherwise close the window
+    // while the user is only trying to leave the studio.
+    SetExitKey(KEY_NULL);
 
     chineseFont_ = LoadChineseHudFont();
     chineseFontLoaded_ = chineseFont_.texture.id != 0;
@@ -223,9 +265,40 @@ bool Application::Initialize(const AppSettings& settings)
         CloseWindow();
         return false;
     }
+    if (!packageStudio_.Initialize())
+    {
+        workbench_.Shutdown();
+        physicsWorld_.Shutdown();
+        CloseWindow();
+        return false;
+    }
 
     firingCycle_.Reset();
     initialized_ = true;
+
+    // The modular hammer experiment is the default experience: the main gun
+    // still owns the bolt and cycle state machine, but its hammer is now
+    // driven by the baked behavior package + external firing-pin contact.
+    if (!ActivateBakedHammer())
+    {
+        TraceLog(LOG_WARNING, "Baked hammer unavailable, staying on live Jolt hammer: %s",
+                 hammerModuleNotice_.c_str());
+    }
+    if (!ActivateBakedBoltGroup())
+    {
+        TraceLog(LOG_WARNING, "Baked bolt group unavailable, staying on live Jolt bolt: %s",
+                 boltModuleNotice_.c_str());
+    }
+    if (!ActivateBakedTrigger())
+    {
+        TraceLog(LOG_WARNING, "Baked trigger unavailable, staying on live trigger input: %s",
+                 triggerModuleNotice_.c_str());
+    }
+    if (!ActivateBakedBullet())
+    {
+        TraceLog(LOG_WARNING, "Baked bullet unavailable, staying on legacy muzzle flash: %s",
+                 bulletModuleNotice_.c_str());
+    }
     return true;
 }
 
@@ -239,6 +312,79 @@ int Application::Run()
     while (!WindowShouldClose())
     {
         const float frameDelta = GetFrameTime();
+        if (studioOpen_)
+        {
+            BeginDrawing();
+            ClearBackground({18, 20, 24, 255});
+            const PackageStudioCommand studioCommand = packageStudio_.Draw();
+            EndDrawing();
+            if (studioCommand == PackageStudioCommand::BackToPrototype)
+            {
+                studioOpen_ = false;
+            }
+            else if (studioCommand == PackageStudioCommand::ApplyHammerPackage)
+            {
+                const HammerBehaviorPackage* package = packageStudio_.GetHammerPackage();
+                if (package == nullptr)
+                {
+                    packageStudio_.ShowApplyFeedback("没有可应用的击锤行为包。", false);
+                }
+                else if (ApplyHammerPackageToPrototype(*package))
+                {
+                    studioOpen_ = false;
+                }
+            }
+            else if (studioCommand == PackageStudioCommand::ApplyBoltGroupPackage)
+            {
+                const BoltGroupBehaviorPackage* package =
+                    packageStudio_.GetBoltGroupPackage();
+                if (package == nullptr)
+                {
+                    packageStudio_.ShowApplyFeedback("没有可应用的枪机与撞针行为包。", false);
+                }
+                else if (ApplyBoltGroupPackageToPrototype(*package))
+                {
+                    studioOpen_ = false;
+                }
+            }
+            else if (studioCommand == PackageStudioCommand::ApplyTriggerPackage)
+            {
+                const TriggerBehaviorPackage* package =
+                    packageStudio_.GetTriggerPackage();
+                if (package == nullptr)
+                {
+                    packageStudio_.ShowApplyFeedback("没有可应用的扳机行为包。", false);
+                }
+                else if (ApplyTriggerPackageToPrototype(*package))
+                {
+                    studioOpen_ = false;
+                }
+            }
+            else if (studioCommand == PackageStudioCommand::ApplyBulletPackage)
+            {
+                const BulletBehaviorPackage* package =
+                    packageStudio_.GetBulletPackage();
+                if (package == nullptr)
+                {
+                    packageStudio_.ShowApplyFeedback("没有可应用的子弹行为包。", false);
+                }
+                else if (ApplyBulletPackageToPrototype(*package))
+                {
+                    studioOpen_ = false;
+                }
+            }
+            continue;
+        }
+        if (IsKeyPressed(KEY_F2))
+        {
+            studioOpen_ = true;
+            packageStudio_.Open();
+            continue;
+        }
+        if (IsKeyPressed(KEY_ESCAPE))
+        {
+            break;
+        }
         firedFlash_ = std::max(0.0f, firedFlash_ - frameDelta);
         cycleFlash_ = std::max(0.0f, cycleFlash_ - frameDelta);
         UpdateEjectedCase(frameDelta);
@@ -249,7 +395,7 @@ int Application::Run()
         int steps = 0;
         while (physicsAccumulator_ >= kFixedDeltaSeconds && steps < kMaxPhysicsStepsPerFrame)
         {
-            if (boltPhysicsActive_)
+            if (!IsBakedBoltActive() && boltPhysicsActive_)
             {
                 if (boltServoActive_)
                 {
@@ -262,28 +408,46 @@ int Application::Run()
                 }
             }
 
-            const float hammerSpeed = hammerFalling_
-                ? kHammerFallSpeed
-                : (hammerTargetAngle_ == tuning_.hammerRestAngle && !hammerDragging_
-                       ? kHammerReturnSpeed
-                       : kHammerDriveSpeed);
-            if (hammerPhysicsActive_)
+            if (bakedHammerActive_)
             {
-                physicsWorld_.SetHammerServoTarget(
-                    hammerBodyHandle_, hammerTargetAngle_, hammerSpeed);
+                // Baked hammer: advance the cached module timeline, not the
+                // Jolt hinge. A firing-pin proxy contact later in this step
+                // is what feeds the logical hammer-strike pulse to the cycle.
+                AdvanceBakedHammer(kFixedDeltaSeconds);
             }
             else
             {
-                const float maxDelta = hammerSpeed * kFixedDeltaSeconds;
-                hammerAngle_ += std::clamp(
-                    hammerTargetAngle_ - hammerAngle_, -maxDelta, maxDelta);
+                const float hammerSpeed = hammerFalling_
+                    ? kHammerFallSpeed
+                    : (hammerTargetAngle_ == tuning_.hammerRestAngle && !hammerDragging_
+                           ? kHammerReturnSpeed
+                           : kHammerDriveSpeed);
+                if (hammerPhysicsActive_)
+                {
+                    physicsWorld_.SetHammerServoTarget(
+                        hammerBodyHandle_, hammerTargetAngle_, hammerSpeed);
+                }
+                else
+                {
+                    const float maxDelta = hammerSpeed * kFixedDeltaSeconds;
+                    hammerAngle_ += std::clamp(
+                        hammerTargetAngle_ - hammerAngle_, -maxDelta, maxDelta);
+                }
             }
+
+            // Bolt-group timeline advances after the hammer so a hammer strike
+            // in this step can launch the pin before the same step's refresh.
+            AdvanceBakedBoltGroup(kFixedDeltaSeconds);
+            // Trigger.Break may schedule hammer release in this very step;
+            // RefreshInputFromMechanism then sees the resulting shot pending.
+            AdvanceBakedTrigger(kFixedDeltaSeconds);
+            AdvanceBakedBullet(kFixedDeltaSeconds);
 
             RefreshInputFromMechanism(input);
             lastResult_ = firingCycle_.Update(input, kFixedDeltaSeconds);
             physicsWorld_.Step(kFixedDeltaSeconds);
 
-            if (boltPhysicsActive_ && boltServoActive_ && !boltDragging_
+            if (!IsBakedBoltActive() && boltPhysicsActive_ && boltServoActive_ && !boltDragging_
                 && std::abs(physicsWorld_.GetBodyPositionX(boltBodyHandle_)
                             - boltServoTargetX_) <= kBoltServoDoneTolerance)
             {
@@ -303,7 +467,6 @@ int Application::Run()
         }
 
         UpdatePhysicalReadbacks();
-        toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
 
         BeginDrawing();
         ClearBackground({18, 20, 24, 255});
@@ -319,49 +482,94 @@ int Application::Run()
         // depth-cull the internals behind its front wall)
         DrawCube({2.1f, 1.0f, 0.0f}, 1.8f, 0.24f, 0.24f, {90, 96, 106, 255});
 
-        // Firing pin rides inside the bolt and strikes forward on a release
+        // Firing pin rides inside the bolt. In the baked bolt-group mode its
+        // forward offset comes from the pin-strike track; in live mode the old
+        // FiringCycle-driven visual fallback is kept.
         const bool hammerStriking = lastResult_.state == FiringCycleState::Firing;
-        const float pinStrikeProgress =
-            hammerStriking
-                ? std::max(0.0f, 1.0f - lastResult_.timeInState / 0.05f)
-                : 0.0f;
-        const float pinTipOffset = 0.02f + 0.12f * pinStrikeProgress;
+        const bool bakedBolt = IsBakedBoltActive();
+        const BoltGroupDesign& boltRenderDesign =
+            bakedBolt && boltAssembly_ ? boltPackage_.design : kDefaultBoltGroupDesign;
+        const float boltClosedX = bakedBolt && boltAssembly_
+            ? boltPackage_.design.closedX
+            : tuning_.boltForwardX;
+        const float boltOpenX = bakedBolt && boltAssembly_
+            ? boltPackage_.design.openX
+            : tuning_.boltRearX;
+        bool pinInFlight = false;
+        float pinForwardOffset = 0.0f;
+        if (bakedBolt && boltAssembly_)
+        {
+            pinForwardOffset = boltAssembly_->GetPinOffset();
+            const BoltGroupState pinState = boltAssembly_->GetState();
+            pinInFlight = pinState == BoltGroupState::PinDriving
+                || pinState == BoltGroupState::PinReturning;
+        }
+        else
+        {
+            const float pinStrikeProgress =
+                hammerStriking
+                    ? std::max(0.0f, 1.0f - lastResult_.timeInState / 0.05f)
+                    : 0.0f;
+            pinForwardOffset = 0.12f * pinStrikeProgress;
+            pinInFlight = hammerStriking;
+        }
         const Vector3 pinCenter{
-            boltPositionX_ + 0.225f + pinTipOffset * 0.5f,
+            boltPositionX_ + boltRenderDesign.pinRestLocalX + pinForwardOffset,
             1.0f,
             0.0f,
         };
         DrawCube(pinCenter,
-                 0.16f + pinTipOffset, 0.07f, 0.07f,
-                 hammerStriking ? RED : kColorFiringPin);
+                 boltRenderDesign.pinHalfX * 2.0f,
+                 boltRenderDesign.pinHalfY * 2.0f,
+                 boltRenderDesign.pinHalfZ * 2.0f,
+                 pinInFlight ? RED : kColorFiringPin);
 
         // Bolt travel rail: always-on motion range indicator
         const Color railColor{kColorBolt.r, kColorBolt.g, kColorBolt.b, 110};
-        DrawLine3D({tuning_.boltRearX, 1.0f, 0.35f}, {tuning_.boltForwardX, 1.0f, 0.35f}, railColor);
-        DrawLine3D({tuning_.boltRearX, 0.9f, 0.35f}, {tuning_.boltRearX, 1.1f, 0.35f}, railColor);
-        DrawLine3D({tuning_.boltForwardX, 0.9f, 0.35f}, {tuning_.boltForwardX, 1.1f, 0.35f}, railColor);
+        DrawLine3D({boltOpenX, 1.0f, 0.35f}, {boltClosedX, 1.0f, 0.35f}, railColor);
+        DrawLine3D({boltOpenX, 0.9f, 0.35f}, {boltOpenX, 1.1f, 0.35f}, railColor);
+        DrawLine3D({boltClosedX, 0.9f, 0.35f}, {boltClosedX, 1.1f, 0.35f}, railColor);
 
         // Bolt body (inside receiver) + refined sub-parts
-        const bool boltHovered = IsMouseOverBolt();
+        const bool boltHovered = !bakedBolt && IsMouseOverBolt();
         const Color boltColor = kColorBolt;
-        DrawCube({boltPositionX_, 1.0f, 0.0f}, 0.45f, 0.5f, 0.5f, boltColor);
-        DrawCubeWires({boltPositionX_, 1.0f, 0.0f}, 0.45f, 0.5f, 0.5f,
+        DrawCube({boltPositionX_, 1.0f, 0.0f},
+                 boltRenderDesign.boltHalfX * 2.0f,
+                 boltRenderDesign.boltHalfY * 2.0f,
+                 boltRenderDesign.boltHalfZ * 2.0f, boltColor);
+        DrawCubeWires({boltPositionX_, 1.0f, 0.0f},
+                      boltRenderDesign.boltHalfX * 2.0f,
+                      boltRenderDesign.boltHalfY * 2.0f,
+                      boltRenderDesign.boltHalfZ * 2.0f,
                       boltHovered ? YELLOW : BLACK);
 
         // Locking lugs on the bolt face (engage the receiver raceway)
-        DrawCube({boltPositionX_ + 0.16f, 1.26f, 0.15f}, 0.12f, 0.08f, 0.12f, boltColor);
-        DrawCube({boltPositionX_ + 0.16f, 1.26f, -0.15f}, 0.12f, 0.08f, 0.12f, boltColor);
+        const float lugX = boltPositionX_ + boltRenderDesign.boltHalfX * 0.71f;
+        const float lugY = 1.0f + boltRenderDesign.boltHalfY + 0.02f;
+        const float lugZ = boltRenderDesign.boltHalfZ * 0.60f;
+        const float lugWidth = boltRenderDesign.boltHalfX * 0.53f;
+        const float lugDepth = boltRenderDesign.boltHalfZ * 0.48f;
+        DrawCube({lugX, lugY, lugZ}, lugWidth, 0.08f, lugDepth, boltColor);
+        DrawCube({lugX, lugY, -lugZ}, lugWidth, 0.08f, lugDepth, boltColor);
 
         // Cocking piece riding at the bolt tail
-        DrawCube({boltPositionX_ - 0.28f, 1.0f, 0.0f}, 0.08f, 0.3f, 0.3f, boltColor);
+        DrawCube({boltPositionX_ - boltRenderDesign.boltHalfX * 1.244f, 1.0f, 0.0f},
+                 0.08f,
+                 boltRenderDesign.boltHalfY * 1.2f,
+                 boltRenderDesign.boltHalfZ * 1.2f, boltColor);
 
         // Bolt handle: rotates as the bolt moves (rotation = unlock angle)
+        const float boltSpan = std::max(0.001f, boltClosedX - boltOpenX);
         const float boltProgress = std::clamp(
-            (tuning_.boltForwardX - boltPositionX_) / (tuning_.boltForwardX - tuning_.boltRearX),
+            (boltClosedX - boltPositionX_) / boltSpan,
             0.0f,
             1.0f);
         const float handleAngle = boltProgress * 1.3f;
-        const Vector3 handleRoot{boltPositionX_ - 0.05f, 1.05f, 0.26f};
+        const Vector3 handleRoot{
+            boltPositionX_ - boltRenderDesign.boltHalfX * 0.22f,
+            1.0f + boltRenderDesign.boltHalfY * 0.20f,
+            boltRenderDesign.boltHalfZ * 1.04f,
+        };
         const Vector3 handleTip{
             handleRoot.x,
             handleRoot.y - 0.28f * std::cos(handleAngle),
@@ -371,38 +579,64 @@ int Application::Run()
         DrawSphere(handleTip, 0.07f, boltHovered ? GOLD : boltColor);
 
         // Charging handle stem + knob (grabbable)
-        DrawCube({boltPositionX_, 1.3f, 0.0f}, 0.12f, 0.2f, 0.12f, kColorBolt);
-        DrawCube({boltPositionX_, 1.48f, 0.0f}, 0.22f, 0.14f, 0.22f,
+        const float knobY = 1.0f + boltRenderDesign.handleLocalY;
+        DrawCube({boltPositionX_, 1.0f + boltRenderDesign.handleLocalY * 0.65f, 0.0f},
+                 boltRenderDesign.handleHalfX * 1.1f,
+                 boltRenderDesign.handleLocalY * 0.42f,
+                 boltRenderDesign.handleHalfZ * 1.1f, kColorBolt);
+        DrawCube({boltPositionX_, knobY, 0.0f},
+                 boltRenderDesign.handleHalfX * 2.0f,
+                 boltRenderDesign.handleHalfY * 2.0f,
+                 boltRenderDesign.handleHalfZ * 2.0f,
                  boltHovered ? GOLD : kColorBolt);
-        DrawCubeWires({boltPositionX_, 1.48f, 0.0f}, 0.22f, 0.14f, 0.22f,
+        DrawCubeWires({boltPositionX_, knobY, 0.0f},
+                      boltRenderDesign.handleHalfX * 2.0f,
+                      boltRenderDesign.handleHalfY * 2.0f,
+                      boltRenderDesign.handleHalfZ * 2.0f,
                       boltHovered ? YELLOW : DARKGRAY);
         if (boltHovered)
         {
-            DrawCubeWires({boltPositionX_, 1.48f, 0.0f}, 0.3f, 0.22f, 0.3f, GOLD);
+            DrawCubeWires({boltPositionX_, knobY, 0.0f},
+                          boltRenderDesign.handleHalfX * 2.0f + 0.08f,
+                          boltRenderDesign.handleHalfY * 2.0f + 0.08f,
+                          boltRenderDesign.handleHalfZ * 2.0f + 0.08f, GOLD);
         }
 
         // Hammer lever: pivot at rear of receiver, thumb piece at the tip
+        const bool bakedHammer = IsBakedHammerActive();
+        const HammerDesign& hammerRenderDesign =
+            bakedHammer && hammerAssembly_ ? hammerPackage_.design : kDefaultHammerDesign;
+        const float hammerRestAngle = bakedHammer
+            ? hammerRenderDesign.restAngle
+            : tuning_.hammerRestAngle;
+        const float hammerCockedAngle = bakedHammer
+            ? hammerRenderDesign.cockedAngle
+            : tuning_.hammerCockedAngle;
+        const float hammerGrabX =
+            hammerRenderDesign.pivotX - hammerRenderDesign.length * 0.8f;
+        const float hammerGrabY = hammerRenderDesign.pivotY;
         const Vector2 hammerTip = GetHammerTipWorld();
-        const Vector3 hammerPivot{kHammerPivotX, kHammerPivotY, 0.0f};
+        const Vector3 hammerPivot{
+            hammerRenderDesign.pivotX, hammerRenderDesign.pivotY, 0.0f};
         const Vector3 hammerTip3{hammerTip.x, hammerTip.y, 0.0f};
         const bool hammerCocked = toggles_.hammerCocked;
         const Color hammerColor = kColorHammer;
-        const bool hammerHovered = IsMouseOverHammer();
+        const bool hammerHovered = !bakedHammer && IsMouseOverHammer();
 
         // Hammer swing sector: always-on motion range indicator
         const Color sectorColor{kColorHammer.r, kColorHammer.g, kColorHammer.b, 110};
         constexpr int kSectorSegments = 24;
         for (int i = 0; i < kSectorSegments; ++i)
         {
-            const float a0 = tuning_.hammerRestAngle
-                + (tuning_.hammerCockedAngle - tuning_.hammerRestAngle) * i / kSectorSegments;
-            const float a1 = tuning_.hammerRestAngle
-                + (tuning_.hammerCockedAngle - tuning_.hammerRestAngle) * (i + 1) / kSectorSegments;
+            const float a0 = hammerRestAngle
+                + (hammerCockedAngle - hammerRestAngle) * i / kSectorSegments;
+            const float a1 = hammerRestAngle
+                + (hammerCockedAngle - hammerRestAngle) * (i + 1) / kSectorSegments;
             DrawLine3D(
-                {kHammerPivotX + kHammerLength * std::cos(a0),
-                 kHammerPivotY + kHammerLength * std::sin(a0), 0.0f},
-                {kHammerPivotX + kHammerLength * std::cos(a1),
-                 kHammerPivotY + kHammerLength * std::sin(a1), 0.0f},
+                {hammerRenderDesign.pivotX + hammerRenderDesign.length * std::cos(a0),
+                 hammerRenderDesign.pivotY + hammerRenderDesign.length * std::sin(a0), 0.0f},
+                {hammerRenderDesign.pivotX + hammerRenderDesign.length * std::cos(a1),
+                 hammerRenderDesign.pivotY + hammerRenderDesign.length * std::sin(a1), 0.0f},
                 sectorColor);
         }
 
@@ -415,15 +649,91 @@ int Application::Run()
         }
 
         // External grab marker for the hammer (resting tip is inside the action)
-        DrawSphere({kHammerGrabProxyX, kHammerGrabProxyY, 0.0f}, 0.09f,
+        DrawSphere({hammerGrabX, hammerGrabY, 0.0f}, 0.09f,
                    hammerHovered ? GOLD : Color{180, 150, 60, 255});
-        DrawLine3D(hammerPivot, {kHammerGrabProxyX, kHammerGrabProxyY, 0.0f},
+        DrawLine3D(hammerPivot, {hammerGrabX, hammerGrabY, 0.0f},
                    Color{120, 105, 60, 255});
 
+        // Baked hammer module: overlay the exported proxy boxes and the
+        // neighbouring firing-pin proxy. These are not debug-only shapes: the
+        // assembly runtime actually tests the head box against this pin box.
+        if (bakedHammerActive_ && hammerAssembly_)
+        {
+            const HammerPlaybackPose& pose = hammerAssembly_->GetPose();
+            const CollisionBox& pin = hammerAssembly_->GetFiringPinBox();
+            const bool pinContact = CollisionBoxesOverlap(
+                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
+                pin);
+            const bool struckHighlight =
+                hammerAssembly_->GetState() == HammerAssemblyState::Struck;
+            DrawCollisionBoxWireframe(
+                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Shank)],
+                {90, 170, 255, 190});
+            DrawCollisionBoxWireframe(
+                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
+                struckHighlight ? RED : (pinContact ? ORANGE : GOLD));
+            DrawCollisionBoxWireframe(
+                pin,
+                struckHighlight ? RED : (pinContact ? ORANGE : Color{255, 140, 60, 255}));
+        }
+
+        if (bakedBolt && boltAssembly_)
+        {
+            const BoltGroupPose& pose = boltAssembly_->GetPose();
+            const BoltGroupState boltState = boltAssembly_->GetState();
+            pinInFlight = boltState == BoltGroupState::PinDriving
+                || boltState == BoltGroupState::PinReturning;
+            DrawCollisionBoxWireframe(
+                pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::Body)],
+                {90, 170, 255, 190});
+            DrawCollisionBoxWireframe(
+                pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::Handle)],
+                {120, 200, 255, 180});
+            DrawCollisionBoxWireframe(
+                pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::PinAtRest)],
+                pinInFlight ? RED : GOLD);
+        }
+
+        if (IsBakedBulletActive() && bulletAssembly_)
+        {
+            const BulletAssemblyState bulletState = bulletAssembly_->GetState();
+            if (bulletState == BulletAssemblyState::BoreTravel
+                || bulletState == BulletAssemblyState::Downrange)
+            {
+                const BulletPose& bulletPose = bulletAssembly_->GetPose();
+                const BulletDesign& bulletDesign = bulletPackage_.design;
+                const Vector3 bulletCenter{bulletPose.bulletX, 1.0f, 0.0f};
+                DrawCube(
+                    bulletCenter,
+                    bulletDesign.halfX * 2.0f,
+                    bulletDesign.halfY * 2.0f,
+                    bulletDesign.halfZ * 2.0f,
+                    kColorRound);
+                DrawSphere(
+                    {bulletPose.bulletX + bulletDesign.halfX * 0.55f, 1.0f, 0.0f},
+                    bulletDesign.halfY,
+                    kColorRound);
+                DrawCollisionBoxWireframe(
+                    bulletPose.collisionBox,
+                    bulletState == BulletAssemblyState::Downrange ? GOLD : ORANGE);
+            }
+        }
+
         // Extractor claw on the bolt face follows the bolt
-        DrawCube({boltPositionX_ + 0.21f, 1.17f, 0.0f}, 0.1f, 0.08f, 0.12f,
+        const Vector3 extractorCenter{
+            boltPositionX_ + boltRenderDesign.boltHalfX * 0.933f,
+            1.0f + boltRenderDesign.boltHalfY * 0.68f,
+            0.0f,
+        };
+        DrawCube(extractorCenter,
+                 boltRenderDesign.boltHalfX * 0.44f,
+                 boltRenderDesign.boltHalfY * 0.32f,
+                 boltRenderDesign.boltHalfZ * 0.48f,
                  kColorExtractor);
-        DrawCubeWires({boltPositionX_ + 0.21f, 1.17f, 0.0f}, 0.1f, 0.08f, 0.12f,
+        DrawCubeWires(extractorCenter,
+                      boltRenderDesign.boltHalfX * 0.44f,
+                      boltRenderDesign.boltHalfY * 0.32f,
+                      boltRenderDesign.boltHalfZ * 0.48f,
                       DARKGRAY);
 
         // Ejector: fixed stud opposite the extractor, kicks the case on eject
@@ -432,18 +742,42 @@ int Application::Run()
                  ejecting ? YELLOW : kColorEjector);
 
         // Sear: rises to hold a cocked hammer, drops out of the way on trigger
-        const bool triggerPulled = IsKeyDown(KEY_T);
+        const bool bakedTrigger = IsBakedTriggerActive() && triggerAssembly_;
+        const bool triggerPulled = bakedTrigger
+            ? triggerAssembly_->GetState() != TriggerAssemblyState::Idle
+            : IsKeyDown(KEY_T);
         const float searLift = (hammerCocked && !triggerPulled) ? 0.06f : -0.04f;
         DrawCube({-1.12f, 0.72f + searLift, 0.0f}, 0.12f, 0.12f, 0.14f,
                  kColorSear);
 
-        // Trigger lever pivots under the receiver when pulled
-        const float triggerPivotX = -0.85f;
-        const float triggerPivotY = 0.66f;
-        const float triggerAngle = 0.55f + (triggerPulled ? -0.4f : 0.0f);
+        // Trigger lever pivots under the receiver when pulled. With the baked
+        // trigger package its hinge angle comes from TriggerAssembly, so
+        // Break, bottom-out and return are visible frame-by-frame.
+        const TriggerDesign& triggerRenderDesign = bakedTrigger
+            ? triggerPackage_.design
+            : kDefaultTriggerDesign;
+        float triggerAngle = triggerRenderDesign.restAngle;
+        if (bakedTrigger)
+        {
+            triggerAngle = triggerAssembly_->GetPose().angle;
+            DrawCollisionBoxWireframe(
+                triggerAssembly_->GetPose().collisionBoxes[
+                    static_cast<std::size_t>(TriggerProxyIndex::Lever)],
+                {120, 190, 255, 180});
+            DrawCollisionBoxWireframe(
+                triggerAssembly_->GetPose().collisionBoxes[
+                    static_cast<std::size_t>(TriggerProxyIndex::Shoe)],
+                triggerPulled ? GOLD : Color{240, 196, 95, 200});
+        }
+        else if (triggerPulled)
+        {
+            triggerAngle = triggerRenderDesign.pulledAngle;
+        }
+        const float triggerPivotX = triggerRenderDesign.pivotX;
+        const float triggerPivotY = triggerRenderDesign.pivotY;
         const Vector3 triggerTip{
-            triggerPivotX + 0.4f * std::sin(triggerAngle),
-            triggerPivotY - 0.4f * std::cos(triggerAngle),
+            triggerPivotX + triggerRenderDesign.length * std::cos(triggerAngle),
+            triggerPivotY + triggerRenderDesign.length * std::sin(triggerAngle),
             0.0f,
         };
         DrawSphere({triggerPivotX, triggerPivotY, 0.0f}, 0.05f, DARKGRAY);
@@ -483,7 +817,9 @@ int Application::Run()
             // The extractor claw holds the case against the bolt face while
             // the bolt is being pulled back.
             drawCartridge(
-                {boltPositionX_ + 0.31f, 1.22f, 0.04f},
+                {boltPositionX_ + boltRenderDesign.boltHalfX + 0.085f,
+                 1.0f + boltRenderDesign.boltHalfY * 0.88f,
+                 0.04f},
                 toggles_.roundChambered);
         }
         else if (liveInAction)
@@ -518,7 +854,7 @@ int Application::Run()
 
         // Left HUD card: the workbench docks on the right, so these never
         // cover each other on the default 1280x720 viewport.
-        DrawRectangleRounded({14.0f, 14.0f, 360.0f, 94.0f}, 0.16f, 8, {14, 16, 22, 220});
+        DrawRectangleRounded({14.0f, 14.0f, 360.0f, 142.0f}, 0.16f, 8, {14, 16, 22, 220});
         DrawTextEx(hudFont, "GunForge 机构原型", {28, 24}, 20, 1, RAYWHITE);
         DrawTextEx(hudFont, TextFormat("状态：%s", ToString(lastResult_.state)),
                    {28, 52}, 18, 1, GetStateColor(lastResult_.state));
@@ -535,17 +871,34 @@ int Application::Run()
         {
             DrawTextEx(hudFont, "循环 +1", {188, 78}, 18, 1, GREEN);
         }
+        DrawTextEx(hudFont,
+                   bakedHammerActive_ ? "击锤：行为包装配（碰撞盒）"
+                                      : "击锤：实时 Jolt 铰链",
+                   {28, 104}, 16, 1, bakedHammerActive_ ? GOLD : SKYBLUE);
+        DrawTextEx(hudFont,
+                   IsBakedBoltActive() ? "枪机：行为包装配（含撞针）"
+                                       : "枪机：实时 Jolt 滑块",
+                   {28, 125}, 16, 1, IsBakedBoltActive() ? GOLD : SKYBLUE);
 
         DrawTextEx(hudFont,
-                   "右键 环绕 | 滚轮 缩放 | 左键 拖枪机 / 扳击锤 | B 枪机换端"
-                   " | R 装弹 | 按住 T 扣扳机 | H 击锤换端 | X 抽壳 | E 抛壳 | U 强制开锁",
+                   "右键 环绕 | 滚轮 缩放 | 左键 拖枪机(实时模式) | B 枪机换端"
+                   " | R 装弹 | 按住 T 扣扳机 | H 击锤切换 | X 抽壳 | E 抛壳 | U 强制开锁",
                    {18, static_cast<float>(GetScreenHeight()) - 24.0f},
                    14, 1, LIGHTGRAY);
 
-        workbench_.Draw(ToString(lastResult_.state),
-                        firingCycle_.GetCompletedCycleCount(),
-                        lastResult_.timeInState,
-                        tuning_);
+        const WorkbenchCommand workbenchCommand = workbench_.Draw(
+            ToString(lastResult_.state),
+            firingCycle_.GetCompletedCycleCount(),
+            lastResult_.timeInState,
+            tuning_,
+            BuildHammerModuleView(),
+            BuildBoltModuleView(),
+            BuildTriggerModuleView(),
+            BuildBulletModuleView());
+        if (workbenchCommand != WorkbenchCommand::None)
+        {
+            HandleWorkbenchCommand(workbenchCommand);
+        }
 
         EndDrawing();
     }
@@ -561,6 +914,7 @@ void Application::Shutdown()
     }
 
     workbench_.Shutdown();
+    packageStudio_.Shutdown();
     if (chineseFontLoaded_)
     {
         UnloadFont(chineseFont_);
@@ -607,7 +961,11 @@ void Application::UpdateCameraOrbit()
 
 void Application::UpdatePhysicalReadbacks()
 {
-    if (boltPhysicsActive_)
+    if (IsBakedBoltActive())
+    {
+        boltPositionX_ = boltAssembly_->GetPose().boltX;
+    }
+    else if (boltPhysicsActive_)
     {
         float x = 0.0f;
         float y = 0.0f;
@@ -623,7 +981,11 @@ void Application::UpdatePhysicalReadbacks()
             boltPositionX_, tuning_.boltRearX, tuning_.boltForwardX);
     }
 
-    if (hammerPhysicsActive_)
+    if (IsBakedHammerActive())
+    {
+        hammerAngle_ = hammerAssembly_->GetPose().angle;
+    }
+    else if (hammerPhysicsActive_)
     {
         hammerAngle_ = physicsWorld_.GetBodyAngleZ(hammerBodyHandle_);
     }
@@ -660,11 +1022,53 @@ void Application::ApplyTuningToPhysics()
 void Application::RefreshInputFromMechanism(MechanismStepInput& input)
 {
     UpdatePhysicalReadbacks();
-    toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
-    if (hammerFalling_
-        && hammerAngle_ <= tuning_.hammerRestAngle + kHammerFinishTolerance)
+    const bool triggerBreakPulse = triggerBreakPulse_;
+    triggerBreakPulse_ = false;
+    if (IsBakedHammerActive())
     {
-        hammerFalling_ = false;
+        // A trigger-caused shot keeps the cycle machine logically cocked and
+        // suppresses its trigger until the firing pin reaches the primer stop.
+        // That event arrives as a one-step pulse, even though the hammer
+        // module itself is already held at Struck.
+        bool logicalCocked = false;
+        if (bakedPrimerPulse_)
+        {
+            input.triggerPressed = true;
+            logicalCocked = true;
+            bakedPrimerPulse_ = false;
+            bakedShotPending_ = false;
+        }
+        else if (bakedShotPending_)
+        {
+            input.triggerPressed = false;
+            logicalCocked = true;
+        }
+        else
+        {
+            logicalCocked = hammerAssembly_->GetState() == HammerAssemblyState::Cocked;
+            // With a baked trigger, the trigger module itself is the physical
+            // latch. The cycle machine must only see the priming pulse; feeding
+            // the raw key here would fire before the trigger reaches Break.
+            input.triggerPressed = IsBakedTriggerActive() ? false : IsKeyDown(KEY_T);
+        }
+        toggles_.hammerCocked = logicalCocked;
+    }
+    else
+    {
+        toggles_.hammerCocked = hammerAngle_ >= tuning_.hammerCockThreshold;
+        if (hammerFalling_
+            && hammerAngle_ <= tuning_.hammerRestAngle + kHammerFinishTolerance)
+        {
+            hammerFalling_ = false;
+        }
+        if (IsBakedTriggerActive())
+        {
+            input.triggerPressed = triggerBreakPulse;
+        }
+        else
+        {
+            input.triggerPressed = IsKeyDown(KEY_T);
+        }
     }
 
     input.roundChambered = toggles_.roundChambered;
@@ -703,10 +1107,26 @@ void Application::HandleMechanismResult(const MechanismStepResult& result)
             // the extraction/ejection steps complete.
             toggles_.roundChambered = false;
             spentCaseInChamber_ = true;
+            if (IsBakedBulletActive() && bulletAssembly_)
+            {
+                // The primer pulse has fired the chambered round. Start the
+                // baked projectile track from its chamber position.
+                bulletAssembly_->Reset();
+                bulletAssembly_->Launch();
+            }
         }
         else
         {
             spentCaseInChamber_ = false;
+        }
+
+        // Mixed mode: live Jolt hammer + baked bolt group. The round has
+        // already fired via the trigger state machine; play the pin track as
+        // the matching firing-pin response without emitting a second shot.
+        if (!IsBakedHammerActive() && IsBakedBoltActive() && boltAssembly_
+            && boltAssembly_->GetState() == BoltGroupState::Closed)
+        {
+            boltAssembly_->StrikeFiringPin();
         }
     }
 
@@ -761,6 +1181,838 @@ void Application::UpdateEjectedCase(const float frameDelta)
     }
 }
 
+bool Application::IsBakedHammerActive() const
+{
+    return bakedHammerActive_ && hammerAssembly_.has_value();
+}
+
+bool Application::ActivateBakedHammer()
+{
+    // The baked module currently shares the geometry/mass defaults with the
+    // live Jolt hammer; only the two tunable angles are taken from the UI.
+    HammerDesign design{};
+    design.pivotX = kHammerPivotX;
+    design.pivotY = kHammerPivotY;
+    design.length = kHammerLength;
+    design.halfHeight = 0.05f;
+    design.halfDepth = 0.08f;
+    design.mass = 0.5f;
+    design.restAngle = tuning_.hammerRestAngle;
+    design.cockedAngle = tuning_.hammerCockedAngle;
+
+    std::string bakeError;
+    const auto baked = BakeHammerBehavior(design, &bakeError);
+    if (!baked)
+    {
+        hammerModuleNotice_ = "Hammer bake failed: " + bakeError;
+        return false;
+    }
+
+    // Keep the previous working package/mode if the replacement is rejected.
+    hammerAssembly_.reset();
+    hammerPackage_ = *baked;
+    const CollisionBox firingPinBox = MakeHammerFiringPinProbe(hammerPackage_.design);
+    hammerAssembly_.emplace(hammerPackage_, firingPinBox);
+    if (!hammerAssembly_->IsValid())
+    {
+        hammerModuleNotice_ =
+            "Hammer assembly rejected the package: " + hammerAssembly_->GetInvalidReason();
+        hammerAssembly_.reset();
+        bakedHammerActive_ = false;
+        return false;
+    }
+
+    bakedHammerActive_ = true;
+    hammerModuleNotice_.clear();
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    hammerFalling_ = false;
+    hammerDragging_ = false;
+    hammerTargetAngle_ = hammerPackage_.design.restAngle;
+    if (hammerPhysicsActive_)
+    {
+        physicsWorld_.StopBody(hammerBodyHandle_);
+    }
+    UpdatePhysicalReadbacks();
+    toggles_.hammerCocked = false;
+    return true;
+}
+
+bool Application::ApplyHammerPackageToPrototype(const HammerBehaviorPackage& package)
+{
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        packageStudio_.ShowApplyFeedback(
+            "当前循环尚未结束，请先回到原型完成循环，再应用工坊行为包。", false);
+        return false;
+    }
+
+    HammerBehaviorPackage candidate = package;
+    const CollisionBox firingPinBox = MakeHammerFiringPinProbe(candidate.design);
+    {
+        HammerAssembly validation(candidate, firingPinBox);
+        if (!validation.IsValid())
+        {
+            packageStudio_.ShowApplyFeedback(
+                "击锤装配器拒绝了该行为包：" + validation.GetInvalidReason(), false);
+            return false;
+        }
+    }
+
+    hammerPackage_ = std::move(candidate);
+    hammerAssembly_.reset();
+    hammerAssembly_.emplace(hammerPackage_, firingPinBox);
+    bakedHammerActive_ = true;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    hammerFalling_ = false;
+    hammerDragging_ = false;
+    hammerTargetAngle_ = hammerPackage_.design.restAngle;
+    tuning_.hammerRestAngle = hammerPackage_.design.restAngle;
+    tuning_.hammerCockedAngle = hammerPackage_.design.cockedAngle;
+    tuning_.hammerCockThreshold = tuning_.hammerRestAngle
+        + (tuning_.hammerCockedAngle - tuning_.hammerRestAngle) * 0.878f;
+    if (hammerPhysicsActive_)
+    {
+        physicsWorld_.StopBody(hammerBodyHandle_);
+    }
+    hammerModuleNotice_ = "已应用工坊包 · " + FormatPackageHash(hammerPackage_.designHash);
+    UpdatePhysicalReadbacks();
+    toggles_.hammerCocked = false;
+    return true;
+}
+
+void Application::UseLiveHammer()
+{
+    bakedHammerActive_ = false;
+    hammerAssembly_.reset();
+    hammerModuleNotice_.clear();
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    hammerDragging_ = false;
+    hammerFalling_ = false;
+    hammerTargetAngle_ = tuning_.hammerRestAngle;
+
+    if (hammerPhysicsActive_)
+    {
+        physicsWorld_.SetHammerServoTarget(
+            hammerBodyHandle_, hammerTargetAngle_, kHammerDriveSpeed);
+    }
+    else
+    {
+        hammerAngle_ = tuning_.hammerRestAngle;
+    }
+    UpdatePhysicalReadbacks();
+}
+
+void Application::ResetBakedHammer()
+{
+    if (!IsBakedHammerActive())
+    {
+        return;
+    }
+    hammerAssembly_->Reset();
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    UpdatePhysicalReadbacks();
+    toggles_.hammerCocked = false;
+}
+
+bool Application::CockBakedHammer()
+{
+    if (!IsBakedHammerActive())
+    {
+        return false;
+    }
+
+    const HammerAssemblyState state = hammerAssembly_->GetState();
+    if (state == HammerAssemblyState::Cocked
+        || state == HammerAssemblyState::Cocking
+        || state == HammerAssemblyState::Falling)
+    {
+        return false;
+    }
+
+    hammerAssembly_->Reset();
+    if (!hammerAssembly_->Cock())
+    {
+        return false;
+    }
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    UpdatePhysicalReadbacks();
+    return true;
+}
+
+bool Application::ReleaseBakedHammer(const bool allowFiring)
+{
+    if (!IsBakedHammerActive()
+        || hammerAssembly_->GetState() != HammerAssemblyState::Cocked)
+    {
+        return false;
+    }
+
+    const bool firesRound =
+        allowFiring && firingCycle_.GetState() == FiringCycleState::Cocked;
+    if (!hammerAssembly_->Release())
+    {
+        return false;
+    }
+    bakedShotPending_ = firesRound;
+    bakedPrimerPulse_ = false;
+    return true;
+}
+
+void Application::AdvanceBakedHammer(const float deltaSeconds)
+{
+    if (!IsBakedHammerActive())
+    {
+        return;
+    }
+
+    const HammerAssemblyState before = hammerAssembly_->GetState();
+    hammerAssembly_->Advance(deltaSeconds);
+    const HammerAssemblyState after = hammerAssembly_->GetState();
+    if (before == HammerAssemblyState::Falling && after == HammerAssemblyState::Struck)
+    {
+        if (bakedShotPending_)
+        {
+            if (IsBakedBoltActive())
+            {
+                // Hammer -> firing pin -> primer -> cycle. Keep the cycle in
+                // its waiting Cocked state; the primer event arrives later.
+                if (!boltAssembly_ || !boltAssembly_->StrikeFiringPin())
+                {
+                    bakedShotPending_ = false;
+                }
+            }
+            else
+            {
+                // Live Jolt bolt mode has no baked firing-pin stage: deliver
+                // the shot pulse directly from the hammer/firing-pin contact.
+                bakedPrimerPulse_ = true;
+            }
+        }
+    }
+    else if (after == HammerAssemblyState::MissedNoContact)
+    {
+        bakedShotPending_ = false;
+        bakedPrimerPulse_ = false;
+    }
+}
+
+void Application::HandleBakedHammerToggle()
+{
+    if (!IsBakedHammerActive())
+    {
+        return;
+    }
+
+    switch (hammerAssembly_->GetState())
+    {
+    case HammerAssemblyState::Rest:
+    case HammerAssemblyState::Struck:
+    case HammerAssemblyState::MissedNoContact:
+        CockBakedHammer();
+        break;
+    case HammerAssemblyState::Cocked:
+        // Debug toggle uncocks without pulling the trigger, matching H in the
+        // live Jolt mode.
+        ReleaseBakedHammer(false);
+        break;
+    case HammerAssemblyState::Cocking:
+    case HammerAssemblyState::Falling:
+        break;
+    }
+}
+
+void Application::HandleWorkbenchCommand(const WorkbenchCommand command)
+{
+    const FiringCycleState cycleState = firingCycle_.GetState();
+    const bool boltModeSwitchAllowed =
+        cycleState == FiringCycleState::Empty
+        || cycleState == FiringCycleState::Locked
+        || cycleState == FiringCycleState::Cocked;
+
+    switch (command)
+    {
+    case WorkbenchCommand::UseLiveHammer:
+        UseLiveHammer();
+        break;
+    case WorkbenchCommand::UseBakedHammer:
+        ActivateBakedHammer();
+        break;
+    case WorkbenchCommand::ResetHammerModule:
+        ResetBakedHammer();
+        break;
+    case WorkbenchCommand::CockHammerModule:
+        CockBakedHammer();
+        break;
+    case WorkbenchCommand::ReleaseHammerModule:
+        ReleaseBakedHammer(true);
+        break;
+    case WorkbenchCommand::RebakeModules:
+        if (bakedHammerActive_)
+        {
+            ActivateBakedHammer();
+        }
+        if (bakedBoltActive_ && boltModeSwitchAllowed)
+        {
+            ActivateBakedBoltGroup();
+        }
+        if (bakedTriggerActive_ && boltModeSwitchAllowed)
+        {
+            ActivateBakedTrigger();
+        }
+        if (bakedBulletActive_)
+        {
+            ActivateBakedBullet();
+        }
+        break;
+    case WorkbenchCommand::UseLiveBolt:
+        if (!boltModeSwitchAllowed)
+        {
+            boltModuleNotice_ = "请先完成当前循环，再切换枪机驱动模式";
+            break;
+        }
+        UseLiveBolt();
+        break;
+    case WorkbenchCommand::UseBakedBolt:
+        if (!boltModeSwitchAllowed)
+        {
+            boltModuleNotice_ = "请先完成当前循环，再切换枪机驱动模式";
+            break;
+        }
+        ActivateBakedBoltGroup();
+        break;
+    case WorkbenchCommand::ResetBoltModule:
+        if (!boltModeSwitchAllowed)
+        {
+            boltModuleNotice_ = "请先完成当前循环，再重置枪机模块";
+            break;
+        }
+        boltModuleNotice_.clear();
+        ResetBakedBoltGroup();
+        break;
+    case WorkbenchCommand::OpenBoltModule:
+        OpenBakedBolt();
+        break;
+    case WorkbenchCommand::CloseBoltModule:
+        CloseBakedBolt();
+        break;
+    case WorkbenchCommand::OpenPackageStudio:
+        studioOpen_ = true;
+        packageStudio_.Open();
+        break;
+    case WorkbenchCommand::UseLiveTrigger:
+        if (!boltModeSwitchAllowed)
+        {
+            triggerModuleNotice_ = "请先完成当前循环，再切换扳机驱动模式";
+            break;
+        }
+        UseLiveTrigger();
+        break;
+    case WorkbenchCommand::UseBakedTrigger:
+        if (!boltModeSwitchAllowed)
+        {
+            triggerModuleNotice_ = "请先完成当前循环，再切换扳机驱动模式";
+            break;
+        }
+        ActivateBakedTrigger();
+        break;
+    case WorkbenchCommand::ResetTriggerModule:
+        ResetBakedTrigger();
+        break;
+    case WorkbenchCommand::PullTriggerModule:
+        PullBakedTrigger();
+        break;
+    case WorkbenchCommand::ReleaseTriggerModule:
+        ReleaseBakedTrigger();
+        break;
+    case WorkbenchCommand::UseLiveBullet:
+        UseLiveBullet();
+        break;
+    case WorkbenchCommand::UseBakedBullet:
+        ActivateBakedBullet();
+        break;
+    case WorkbenchCommand::ResetBulletModule:
+        ResetBakedBullet();
+        break;
+    case WorkbenchCommand::LaunchBulletModule:
+        LaunchBakedBullet();
+        break;
+    case WorkbenchCommand::None:
+        break;
+    }
+}
+
+HammerModuleView Application::BuildHammerModuleView() const
+{
+    HammerModuleView view{};
+    view.bakedActive = IsBakedHammerActive();
+    view.available = view.bakedActive;
+    view.notice = hammerModuleNotice_;
+    if (view.bakedActive)
+    {
+        view.stateName = ToString(hammerAssembly_->GetState());
+        view.eventCount = static_cast<unsigned int>(hammerAssembly_->GetEvents().size());
+        view.lastEventName = hammerAssembly_->GetEvents().empty()
+            ? "无"
+            : ToString(hammerAssembly_->GetEvents().back().type);
+        view.hostTimeSeconds = static_cast<float>(hammerAssembly_->GetHostTimeSeconds());
+        view.cycleTimeSeconds = static_cast<float>(hammerAssembly_->GetCycleTimeSeconds());
+        if (hammerAssembly_->GetPlannedStrikeCycleTime())
+        {
+            view.plannedStrikeSeconds =
+                static_cast<float>(*hammerAssembly_->GetPlannedStrikeCycleTime());
+        }
+    }
+    return view;
+}
+
+bool Application::IsBakedBoltActive() const
+{
+    return bakedBoltActive_ && boltAssembly_.has_value();
+}
+
+bool Application::ActivateBakedBoltGroup()
+{
+    BoltGroupDesign design{};
+    design.closedX = tuning_.boltForwardX;
+    design.openX = tuning_.boltRearX;
+
+    std::string bakeError;
+    const auto baked = BakeBoltGroupBehavior(design, &bakeError);
+    if (!baked)
+    {
+        boltModuleNotice_ = "Bolt-group bake failed: " + bakeError;
+        return false;
+    }
+
+    boltAssembly_.reset();
+    boltPackage_ = *baked;
+    boltAssembly_.emplace(boltPackage_);
+    if (!boltAssembly_->IsValid())
+    {
+        boltModuleNotice_ =
+            "Bolt-group assembly rejected the package: " + boltAssembly_->GetInvalidReason();
+        boltAssembly_.reset();
+        bakedBoltActive_ = false;
+        return false;
+    }
+
+    bakedBoltActive_ = true;
+    boltModuleNotice_.clear();
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    boltDragging_ = false;
+    boltServoActive_ = false;
+    if (boltPhysicsActive_)
+    {
+        physicsWorld_.StopBody(boltBodyHandle_);
+    }
+    UpdatePhysicalReadbacks();
+    return true;
+}
+
+bool Application::ApplyBoltGroupPackageToPrototype(const BoltGroupBehaviorPackage& package)
+{
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        packageStudio_.ShowApplyFeedback(
+            "当前循环尚未结束，请先回到原型完成循环，再应用工坊行为包。", false);
+        return false;
+    }
+
+    BoltGroupBehaviorPackage candidate = package;
+    {
+        BoltGroupAssembly validation(candidate);
+        if (!validation.IsValid())
+        {
+            packageStudio_.ShowApplyFeedback(
+                "枪机组装配器拒绝了该行为包：" + validation.GetInvalidReason(), false);
+            return false;
+        }
+    }
+
+    boltPackage_ = std::move(candidate);
+    boltAssembly_.reset();
+    boltAssembly_.emplace(boltPackage_);
+    bakedBoltActive_ = true;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    boltDragging_ = false;
+    boltServoActive_ = false;
+
+    const float travel = boltPackage_.design.closedX - boltPackage_.design.openX;
+    tuning_.boltForwardX = boltPackage_.design.closedX;
+    tuning_.boltRearX = boltPackage_.design.openX;
+    tuning_.boltForwardThreshold = tuning_.boltForwardX - travel * 0.25f;
+    tuning_.boltUnlockedThreshold = tuning_.boltForwardX - travel * 0.75f;
+    if (boltPhysicsActive_)
+    {
+        physicsWorld_.StopBody(boltBodyHandle_);
+    }
+    boltModuleNotice_ = "已应用工坊包 · " + FormatPackageHash(boltPackage_.designHash);
+    UpdatePhysicalReadbacks();
+    return true;
+}
+
+void Application::UseLiveBolt()
+{
+    if (!IsBakedBoltActive())
+    {
+        return;
+    }
+
+    const float handoffX = boltAssembly_->GetPose().boltX;
+    bakedBoltActive_ = false;
+    boltAssembly_.reset();
+    boltPackage_ = BoltGroupBehaviorPackage{};
+    boltModuleNotice_.clear();
+    boltDragging_ = false;
+    boltServoActive_ = false;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    boltPositionX_ = handoffX;
+    if (boltPhysicsActive_)
+    {
+        physicsWorld_.SetBodyPositionX(boltBodyHandle_, handoffX);
+    }
+    UpdatePhysicalReadbacks();
+}
+
+void Application::ResetBakedBoltGroup()
+{
+    if (!IsBakedBoltActive())
+    {
+        return;
+    }
+    boltAssembly_->Reset();
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    UpdatePhysicalReadbacks();
+}
+
+bool Application::OpenBakedBolt()
+{
+    return IsBakedBoltActive() && boltAssembly_->OpenBolt();
+}
+
+bool Application::CloseBakedBolt()
+{
+    return IsBakedBoltActive() && boltAssembly_->CloseBolt();
+}
+
+void Application::AdvanceBakedBoltGroup(const float deltaSeconds)
+{
+    if (!IsBakedBoltActive())
+    {
+        return;
+    }
+
+    const BoltGroupState before = boltAssembly_->GetState();
+    boltAssembly_->Advance(deltaSeconds);
+    const BoltGroupState after = boltAssembly_->GetState();
+    if (before == BoltGroupState::PinDriving && after == BoltGroupState::PinReturning
+        && bakedShotPending_)
+    {
+        // Pin reached the primer stop. Next RefreshInputFromMechanism() emits
+        // the single-cycle firing pulse that advances FiringCycle.
+        bakedPrimerPulse_ = true;
+    }
+}
+
+BoltModuleView Application::BuildBoltModuleView() const
+{
+    BoltModuleView view{};
+    view.bakedActive = IsBakedBoltActive();
+    view.available = view.bakedActive;
+    view.notice = boltModuleNotice_;
+    if (view.bakedActive)
+    {
+        const BoltGroupPose& pose = boltAssembly_->GetPose();
+        view.stateName = ToString(boltAssembly_->GetState());
+        view.eventCount = static_cast<unsigned int>(boltAssembly_->GetEvents().size());
+        view.lastEventName = boltAssembly_->GetEvents().empty()
+            ? "无"
+            : ToString(boltAssembly_->GetEvents().back().type);
+        view.boltX = pose.boltX;
+        view.pinOffset = pose.pinOffset;
+        view.hostTimeSeconds = static_cast<float>(boltAssembly_->GetHostTimeSeconds());
+        view.canOpen = boltAssembly_->GetState() == BoltGroupState::Closed;
+        view.canClose = boltAssembly_->GetState() == BoltGroupState::Open;
+    }
+    return view;
+}
+
+bool Application::IsBakedTriggerActive() const
+{
+    return bakedTriggerActive_ && triggerAssembly_.has_value();
+}
+
+bool Application::ActivateBakedTrigger()
+{
+    std::string bakeError;
+    const auto baked = BakeTriggerBehavior(TriggerDesign{}, &bakeError);
+    if (!baked)
+    {
+        triggerModuleNotice_ = "Trigger bake failed: " + bakeError;
+        return false;
+    }
+    {
+        TriggerAssembly validation(*baked);
+        if (!validation.IsValid())
+        {
+            triggerModuleNotice_ =
+                "Trigger assembly rejected the package: " + validation.GetInvalidReason();
+            return false;
+        }
+    }
+    triggerAssembly_.reset();
+    triggerPackage_ = *baked;
+    triggerAssembly_.emplace(triggerPackage_);
+    bakedTriggerActive_ = true;
+    triggerModuleNotice_.clear();
+    triggerBreakPulse_ = false;
+    triggerKeyPulled_ = false;
+    return true;
+}
+
+bool Application::ApplyTriggerPackageToPrototype(const TriggerBehaviorPackage& package)
+{
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        packageStudio_.ShowApplyFeedback(
+            "当前循环尚未结束，请先回到原型完成循环，再应用工坊行为包。", false);
+        return false;
+    }
+    TriggerBehaviorPackage candidate = package;
+    {
+        TriggerAssembly validation(candidate);
+        if (!validation.IsValid())
+        {
+            packageStudio_.ShowApplyFeedback(
+                "扳机装配器拒绝了该行为包：" + validation.GetInvalidReason(), false);
+            return false;
+        }
+    }
+    triggerPackage_ = std::move(candidate);
+    triggerAssembly_.reset();
+    triggerAssembly_.emplace(triggerPackage_);
+    bakedTriggerActive_ = true;
+    triggerBreakPulse_ = false;
+    triggerKeyPulled_ = false;
+    triggerModuleNotice_ = "已应用工坊包 · " + FormatPackageHash(triggerPackage_.designHash);
+    return true;
+}
+
+void Application::UseLiveTrigger()
+{
+    bakedTriggerActive_ = false;
+    triggerAssembly_.reset();
+    triggerPackage_ = TriggerBehaviorPackage{};
+    triggerModuleNotice_.clear();
+    triggerBreakPulse_ = false;
+    triggerKeyPulled_ = false;
+}
+
+void Application::ResetBakedTrigger()
+{
+    if (!IsBakedTriggerActive())
+    {
+        return;
+    }
+    triggerAssembly_->Reset();
+    triggerBreakPulse_ = false;
+    triggerKeyPulled_ = false;
+}
+
+bool Application::PullBakedTrigger()
+{
+    if (!IsBakedTriggerActive())
+    {
+        return false;
+    }
+    triggerKeyPulled_ = false;
+    return triggerAssembly_->Pull();
+}
+
+bool Application::ReleaseBakedTrigger()
+{
+    if (!IsBakedTriggerActive())
+    {
+        return false;
+    }
+    triggerKeyPulled_ = false;
+    return triggerAssembly_->Release();
+}
+
+void Application::AdvanceBakedTrigger(const float deltaSeconds)
+{
+    if (!IsBakedTriggerActive())
+    {
+        return;
+    }
+    const std::size_t eventCountBefore = triggerAssembly_->GetEvents().size();
+    triggerAssembly_->Advance(deltaSeconds);
+    const auto& events = triggerAssembly_->GetEvents();
+    for (std::size_t i = eventCountBefore; i < events.size(); ++i)
+    {
+        if (events[i].type != TriggerEventType::Break)
+        {
+            continue;
+        }
+        triggerBreakPulse_ = true;
+        if (IsBakedHammerActive() && hammerAssembly_
+            && hammerAssembly_->GetState() == HammerAssemblyState::Cocked
+            && firingCycle_.GetState() == FiringCycleState::Cocked)
+        {
+            // Trigger.Break is the sear-release moment. Everything after it
+            // (hammer fall, firing pin, primer pulse) stays unchanged.
+            ReleaseBakedHammer(true);
+        }
+    }
+}
+
+TriggerModuleView Application::BuildTriggerModuleView() const
+{
+    TriggerModuleView view{};
+    view.bakedActive = IsBakedTriggerActive();
+    view.available = view.bakedActive;
+    view.notice = triggerModuleNotice_;
+    if (view.bakedActive)
+    {
+        view.stateName = ToString(triggerAssembly_->GetState());
+        view.eventCount = static_cast<unsigned int>(triggerAssembly_->GetEvents().size());
+        view.lastEventName = triggerAssembly_->GetEvents().empty()
+            ? "无"
+            : ToString(triggerAssembly_->GetEvents().back().type);
+        view.hostTimeSeconds = static_cast<float>(triggerAssembly_->GetHostTimeSeconds());
+        view.cycleTimeSeconds = triggerPackage_.durationSeconds;
+        view.canPull = triggerAssembly_->GetState() == TriggerAssemblyState::Idle;
+        view.canRelease = triggerAssembly_->GetState() == TriggerAssemblyState::Held;
+    }
+    return view;
+}
+
+bool Application::IsBakedBulletActive() const
+{
+    return bakedBulletActive_ && bulletAssembly_.has_value();
+}
+
+bool Application::ActivateBakedBullet()
+{
+    std::string bakeError;
+    const auto baked = BakeBulletBehavior(BulletDesign{}, &bakeError);
+    if (!baked)
+    {
+        bulletModuleNotice_ = "Bullet bake failed: " + bakeError;
+        return false;
+    }
+    {
+        BulletAssembly validation(*baked);
+        if (!validation.IsValid())
+        {
+            bulletModuleNotice_ =
+                "Bullet assembly rejected the package: " + validation.GetInvalidReason();
+            return false;
+        }
+    }
+    bulletAssembly_.reset();
+    bulletPackage_ = *baked;
+    bulletAssembly_.emplace(bulletPackage_);
+    bakedBulletActive_ = true;
+    bulletModuleNotice_.clear();
+    return true;
+}
+
+bool Application::ApplyBulletPackageToPrototype(const BulletBehaviorPackage& package)
+{
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        packageStudio_.ShowApplyFeedback(
+            "当前循环尚未结束，请先回到原型完成循环，再应用工坊行为包。", false);
+        return false;
+    }
+    BulletBehaviorPackage candidate = package;
+    {
+        BulletAssembly validation(candidate);
+        if (!validation.IsValid())
+        {
+            packageStudio_.ShowApplyFeedback(
+                "子弹装配器拒绝了该行为包：" + validation.GetInvalidReason(), false);
+            return false;
+        }
+    }
+    bulletPackage_ = std::move(candidate);
+    bulletAssembly_.reset();
+    bulletAssembly_.emplace(bulletPackage_);
+    bakedBulletActive_ = true;
+    bulletModuleNotice_ = "已应用工坊包 · " + FormatPackageHash(bulletPackage_.designHash);
+    return true;
+}
+
+void Application::UseLiveBullet()
+{
+    bakedBulletActive_ = false;
+    bulletAssembly_.reset();
+    bulletPackage_ = BulletBehaviorPackage{};
+    bulletModuleNotice_.clear();
+}
+
+bool Application::LaunchBakedBullet()
+{
+    if (!IsBakedBulletActive())
+    {
+        return false;
+    }
+    if (bulletAssembly_->GetState() == BulletAssemblyState::Exited)
+    {
+        bulletAssembly_->Reset();
+    }
+    return bulletAssembly_->Launch();
+}
+
+void Application::ResetBakedBullet()
+{
+    if (IsBakedBulletActive())
+    {
+        bulletAssembly_->Reset();
+    }
+}
+
+void Application::AdvanceBakedBullet(const float deltaSeconds)
+{
+    if (IsBakedBulletActive())
+    {
+        bulletAssembly_->Advance(deltaSeconds);
+    }
+}
+
+BulletModuleView Application::BuildBulletModuleView() const
+{
+    BulletModuleView view{};
+    view.bakedActive = IsBakedBulletActive();
+    view.available = view.bakedActive;
+    view.notice = bulletModuleNotice_;
+    if (view.bakedActive)
+    {
+        const BulletPose& pose = bulletAssembly_->GetPose();
+        view.stateName = ToString(bulletAssembly_->GetState());
+        view.eventCount = static_cast<unsigned int>(bulletAssembly_->GetEvents().size());
+        view.lastEventName = bulletAssembly_->GetEvents().empty()
+            ? "无"
+            : ToString(bulletAssembly_->GetEvents().back().type);
+        view.bulletX = pose.bulletX;
+        view.bulletVelocityX = pose.bulletVelocityX;
+        view.hostTimeSeconds = static_cast<float>(bulletAssembly_->GetHostTimeSeconds());
+        view.canLaunch = bulletAssembly_->GetState() == BulletAssemblyState::Idle
+            || bulletAssembly_->GetState() == BulletAssemblyState::Exited;
+    }
+    return view;
+}
+
 MechanismStepInput Application::BuildMechanismInput()
 {
     UpdatePhysicalReadbacks();
@@ -789,24 +2041,73 @@ MechanismStepInput Application::BuildMechanismInput()
     }
     if (IsKeyPressed(KEY_B))
     {
-        const bool moveRear =
-            boltPositionX_ > (tuning_.boltForwardX + tuning_.boltRearX) * 0.5f;
-        boltServoTargetX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
-        boltServoActive_ = boltPhysicsActive_;
-        boltServoMaxSpeed_ = kBoltSnapSpeed;
-        if (!boltPhysicsActive_)
+        if (IsBakedBoltActive())
         {
-            boltPositionX_ = boltServoTargetX_;
+            const BoltGroupState boltState = boltAssembly_->GetState();
+            if (boltState == BoltGroupState::Closed)
+            {
+                OpenBakedBolt();
+            }
+            else if (boltState == BoltGroupState::Open)
+            {
+                CloseBakedBolt();
+            }
+        }
+        else
+        {
+            const bool moveRear =
+                boltPositionX_ > (tuning_.boltForwardX + tuning_.boltRearX) * 0.5f;
+            boltServoTargetX_ = moveRear ? tuning_.boltRearX : tuning_.boltForwardX;
+            boltServoActive_ = boltPhysicsActive_;
+            boltServoMaxSpeed_ = kBoltSnapSpeed;
+            if (!boltPhysicsActive_)
+            {
+                boltPositionX_ = boltServoTargetX_;
+            }
         }
     }
     if (IsKeyPressed(KEY_H))
     {
-        // Snap the hammer to the opposite end as a debug shortcut. The
-        // dynamic hinge body is still driven through its angular servo.
-        hammerTargetAngle_ = hammerAngle_ >= tuning_.hammerCockThreshold
-            ? tuning_.hammerRestAngle
-            : tuning_.hammerCockedAngle;
-        hammerFalling_ = false;
+        if (IsBakedHammerActive())
+        {
+            HandleBakedHammerToggle();
+        }
+        else
+        {
+            // Snap the hammer to the opposite end as a debug shortcut. The
+            // dynamic hinge body is still driven through its angular servo.
+            hammerTargetAngle_ = hammerAngle_ >= tuning_.hammerCockThreshold
+                ? tuning_.hammerRestAngle
+                : tuning_.hammerCockedAngle;
+            hammerFalling_ = false;
+        }
+    }
+    if (IsBakedTriggerActive() && triggerAssembly_)
+    {
+        if (IsKeyDown(KEY_T))
+        {
+            if (triggerAssembly_->GetState() == TriggerAssemblyState::Idle
+                && triggerAssembly_->Pull())
+            {
+                triggerKeyPulled_ = true;
+            }
+        }
+        else if (triggerKeyPulled_
+                 && triggerAssembly_->GetState() == TriggerAssemblyState::Held)
+        {
+            triggerKeyPulled_ = false;
+            triggerAssembly_->Release();
+        }
+    }
+    // Live-trigger fallback keeps the old direct sear-release path. With a
+    // baked trigger, AdvanceBakedTrigger() emits Break and that event releases
+    // the hammer instead of the raw key becoming a shot command.
+    if (!IsBakedTriggerActive() && IsBakedHammerActive() && hammerAssembly_
+        && hammerAssembly_->GetState() == HammerAssemblyState::Cocked
+        && firingCycle_.GetState() == FiringCycleState::Cocked
+        && IsKeyDown(KEY_T))
+    {
+        ReleaseBakedHammer(true);
     }
     if (IsKeyPressed(KEY_U))
     {
@@ -827,7 +2128,6 @@ MechanismStepInput Application::BuildMechanismInput()
     }
 
     MechanismStepInput input{};
-    input.triggerPressed = IsKeyDown(KEY_T);
     RefreshInputFromMechanism(input);
     return input;
 }
@@ -856,9 +2156,12 @@ bool Application::IsMouseOverBolt() const
 
 Vector2 Application::GetHammerTipWorld() const
 {
+    const HammerDesign& design = IsBakedHammerActive()
+        ? hammerPackage_.design
+        : kDefaultHammerDesign;
     return {
-        kHammerPivotX + kHammerLength * std::cos(hammerAngle_),
-        kHammerPivotY + kHammerLength * std::sin(hammerAngle_),
+        design.pivotX + design.length * std::cos(hammerAngle_),
+        design.pivotY + design.length * std::sin(hammerAngle_),
     };
 }
 
@@ -888,6 +2191,12 @@ bool Application::IsMouseOverHammer() const
 
 void Application::HandleHammerMouseDrag()
 {
+    if (IsBakedHammerActive())
+    {
+        hammerDragging_ = false;
+        return;
+    }
+
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)
         && IsMouseOverHammer()
         && !boltDragging_)
@@ -947,6 +2256,12 @@ float Application::GetBoltPlanePixelsPerWorldUnit() const
 
 void Application::HandleBoltMouseDrag()
 {
+    if (IsBakedBoltActive())
+    {
+        boltDragging_ = false;
+        return;
+    }
+
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && IsMouseOverBolt() && !hammerDragging_)
     {
         boltDragging_ = true;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(GunForge VERSION 0.0.3 LANGUAGES CXX)
+project(GunForge VERSION 0.0.10 LANGUAGES CXX)
 
 option(GUNFORGE_BUILD_TESTS "Build GunForge tests" ON)
 option(GUNFORGE_ENABLE_IMGUI "Enable the Dear ImGui workbench" ON)
@@ -67,7 +67,7 @@ set(GUNFORGE_SOURCES
     src/app/Application.cpp
     src/assembly/AssemblyGraph.cpp
     src/mechanism/FiringCycle.cpp
-    src/physics/PhysicsWorld.cpp
+    src/workbench/PackageStudio.cpp
     src/workbench/Workbench.cpp
 )
 
@@ -138,6 +138,48 @@ add_custom_command(TARGET GunForge POST_BUILD
             $<TARGET_FILE_DIR:GunForge>/assets
 )
 
+# First modular behavior-package experiment: an isolated hammer baker and a
+# physics-free playback layer. The main GunForge prototype does not depend on
+# this library yet; it is kept separate so the module contract can be tested in
+# isolation before it is wired into the full-gun simulation.
+add_library(GunForgeHammerCore STATIC
+    src/modules/BoltGroupAssembly.cpp
+    src/modules/BoltModule.cpp
+    src/modules/BulletAssembly.cpp
+    src/modules/BulletModule.cpp
+    src/modules/HammerAssembly.cpp
+    src/modules/HammerModule.cpp
+    src/modules/HammerPlayback.cpp
+    src/modules/TriggerAssembly.cpp
+    src/modules/TriggerModule.cpp
+    src/physics/PhysicsWorld.cpp
+)
+target_include_directories(GunForgeHammerCore PUBLIC src)
+target_link_libraries(GunForgeHammerCore PUBLIC Jolt)
+target_compile_features(GunForgeHammerCore PUBLIC cxx_std_20)
+if(MSVC)
+    target_compile_options(GunForgeHammerCore PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(GunForgeHammerCore PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(GunForgeHammerBake src/modules/HammerBakeMain.cpp)
+target_link_libraries(GunForge PRIVATE GunForgeHammerCore)
+target_link_libraries(GunForgeHammerBake PRIVATE GunForgeHammerCore)
+if(MSVC)
+    target_compile_options(GunForgeHammerBake PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(GunForgeHammerBake PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(GunForgeBoltBake src/modules/BoltBakeMain.cpp)
+target_link_libraries(GunForgeBoltBake PRIVATE GunForgeHammerCore)
+if(MSVC)
+    target_compile_options(GunForgeBoltBake PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(GunForgeBoltBake PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(GUNFORGE_BUILD_TESTS)
     enable_testing()
 
@@ -167,4 +209,44 @@ if(GUNFORGE_BUILD_TESTS)
     endif()
 
     add_test(NAME PhysicsConstraints COMMAND GunForgePhysicsTests)
+
+    add_executable(GunForgeHammerTests tests/HammerModuleTests.cpp)
+    target_link_libraries(GunForgeHammerTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeHammerTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeHammerTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME HammerBehaviorPackage COMMAND GunForgeHammerTests)
+
+    add_executable(GunForgeHammerAssemblyTests tests/HammerAssemblyTests.cpp)
+    target_link_libraries(GunForgeHammerAssemblyTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeHammerAssemblyTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeHammerAssemblyTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME HammerAssemblyRuntime COMMAND GunForgeHammerAssemblyTests)
+
+    add_executable(GunForgeBoltGroupTests tests/BoltGroupTests.cpp)
+    target_link_libraries(GunForgeBoltGroupTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeBoltGroupTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeBoltGroupTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME BoltGroupBehavior COMMAND GunForgeBoltGroupTests)
+
+    add_executable(GunForgeTriggerBulletTests tests/TriggerBulletTests.cpp)
+    target_link_libraries(GunForgeTriggerBulletTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeTriggerBulletTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeTriggerBulletTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME TriggerBulletBehavior COMMAND GunForgeTriggerBulletTests)
 endif()

@@ -33,3 +33,6 @@ third_party/
 .DS_Store
 Thumbs.db
 .ptc-repl-*.js
+
+# Local behavior-package studio exports (examples live under docs/)
+exports/

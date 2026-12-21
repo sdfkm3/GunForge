@@ -41,6 +41,17 @@ public:
         float halfZ,
         float mass,
         unsigned int& outHandle);
+    // Generic dynamic box on a world-X slider (used by the bolt group baker
+    // for both the bolt body and its isolated firing-pin strike track).
+    bool CreateSliderBody(
+        float startX,
+        float minX,
+        float maxX,
+        float halfX,
+        float halfY,
+        float halfZ,
+        float mass,
+        unsigned int& outHandle);
     bool CreateHammerBody(
         float pivotX,
         float pivotY,
@@ -66,12 +77,16 @@ public:
     [[nodiscard]] float GetBodyVelocityX(unsigned int handle) const;
     // Rotation around the hinge axis (+Z), in radians.
     [[nodiscard]] float GetBodyAngleZ(unsigned int handle) const;
+    [[nodiscard]] float GetBodyAngularVelocityZ(unsigned int handle) const;
     [[nodiscard]] float GetSimulatedTime() const;
 
     // Slider limits are world-space X positions. If the new range no longer
     // contains the constraint origin the slider is rebuilt at the clamped
     // bolt position, so the body is always safely inside its limits.
     bool SetBoltLimits(unsigned int handle, float minX, float maxX);
+    // Teleports a slider body along its axis and clears its velocity. Used
+    // when switching the main app between live and baked bolt playback.
+    bool SetBodyPositionX(unsigned int handle, float x);
     // Hinge limits are absolute hammer angles in radians. The passed range is
     // widened if needed so that the constraint's zero/reference angle remains
     // reachable, as required by Jolt.
@@ -82,6 +97,12 @@ public:
     bool SetBodyServoTarget(unsigned int handle, float targetX, float maxSpeed);
     // Angular velocity servo for the hammer, in radians and radians/second.
     bool SetHammerServoTarget(unsigned int handle, float targetAngle, float maxAngularSpeed);
+    // Apply a Z-axis torque for the next Step (Jolt clears accumulated forces
+    // after each update, so call this again every fixed step for a spring).
+    bool AddBodyTorqueZ(unsigned int handle, float torque);
+    // X-axis force/impulse for the isolated firing-pin spring and hammer blow.
+    bool AddBodyForceX(unsigned int handle, float force);
+    bool AddBodyImpulseX(unsigned int handle, float impulse);
     // Brings a mechanism body to rest and disables any hinge motor.
     bool StopBody(unsigned int handle);
 

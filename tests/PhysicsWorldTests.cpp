@@ -221,5 +221,65 @@ int main()
     world.Shutdown();
     failures += Expect(!world.IsInitialized(), "physics world shuts down");
 
+    // Torque is the low-level input used by the offline hammer baker. Verify
+    // that a Z torque accelerates the hinge body and that stopping clears it.
+    PhysicsWorld torqueWorld{};
+    failures += Expect(torqueWorld.Initialize(settings), "torque test world initializes");
+    unsigned int torqueHammer = 0;
+    failures += Expect(
+        torqueWorld.CreateHammerBody(0.0f, 1.0f, 0.5f, 0.05f, 0.08f, 0.5f,
+                                     0.5f, -0.5f, 1.5f, torqueHammer),
+        "torque test hammer is created");
+    StepIdle(torqueWorld, 0.05f);
+    const float startAngle = torqueWorld.GetBodyAngleZ(torqueHammer);
+    const int torqueSteps = static_cast<int>(0.1f / kFixedDelta);
+    for (int i = 0; i < torqueSteps; ++i)
+    {
+        torqueWorld.AddBodyTorqueZ(torqueHammer, 0.6f);
+        torqueWorld.Step(kFixedDelta);
+    }
+    failures += Expect(torqueWorld.GetBodyAngularVelocityZ(torqueHammer) > 0.1f,
+        "positive Z torque produces positive angular velocity");
+    failures += Expect(torqueWorld.GetBodyAngleZ(torqueHammer) > startAngle + 0.02f,
+        "Z torque advances the hinge angle");
+    failures += Expect(!torqueWorld.AddBodyTorqueZ(0xFFFFFFFFu, 1.0f),
+        "torque rejects an invalid handle");
+    torqueWorld.StopBody(torqueHammer);
+    torqueWorld.Step(kFixedDelta);
+    failures += Expect(Near(torqueWorld.GetBodyAngularVelocityZ(torqueHammer), 0.0f, 0.01f),
+        "stopping clears angular velocity after torque driven motion");
+    torqueWorld.Shutdown();
+
+    // Generic slider helper used by the bolt-group baker: add an impulse, a
+    // force, and verify the mode-handoff teleport clamp.
+    PhysicsWorld sliderWorld{};
+    failures += Expect(sliderWorld.Initialize(settings), "generic slider test world initializes");
+    unsigned int sliderBody = 0;
+    failures += Expect(
+        sliderWorld.CreateSliderBody(0.0f, -0.5f, 0.5f, 0.1f, 0.1f, 0.1f, 0.2f, sliderBody),
+        "generic slider body is created");
+    failures += Expect(sliderWorld.AddBodyImpulseX(sliderBody, 0.1f),
+        "X impulse is accepted by the slider body");
+    sliderWorld.Step(kFixedDelta);
+    failures += Expect(sliderWorld.GetBodyVelocityX(sliderBody) > 0.2f,
+        "positive X impulse accelerates the slider body");
+    failures += Expect(sliderWorld.AddBodyForceX(sliderBody, -2.0f),
+        "X force is accepted by the slider body");
+    for (int i = 0; i < 48; ++i)
+    {
+        sliderWorld.AddBodyForceX(sliderBody, -2.0f);
+        sliderWorld.Step(kFixedDelta);
+    }
+    failures += Expect(sliderWorld.GetBodyVelocityX(sliderBody) < 0.1f,
+        "negative X force decelerates the slider body");
+    failures += Expect(sliderWorld.SetBodyPositionX(sliderBody, 9.0f)
+                           && Near(sliderWorld.GetBodyPositionX(sliderBody), 0.5f, 0.001f),
+        "slider teleport clamps to the upper travel limit");
+    failures += Expect(sliderWorld.SetBodyPositionX(sliderBody, 0.2f)
+                           && Near(sliderWorld.GetBodyPositionX(sliderBody), 0.2f, 0.001f)
+                           && Near(sliderWorld.GetBodyVelocityX(sliderBody), 0.0f, 0.001f),
+        "slider teleport moves the body and clears its velocity");
+    sliderWorld.Shutdown();
+
     return failures == 0 ? 0 : 1;
 }
