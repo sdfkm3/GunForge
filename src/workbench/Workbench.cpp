@@ -1,6 +1,7 @@
 #include "workbench/Workbench.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 #if GUNFORGE_ENABLE_IMGUI
 #include "imgui.h"
@@ -46,6 +47,154 @@ void LoadWorkbenchFonts()
     }
 }
 
+void DrawLiveFourBar(const RealtimeFireView& view)
+{
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = std::max(280.0f, ImGui::GetContentRegionAvail().x);
+    const float height = 236.0f;
+    ImGui::Dummy(ImVec2(width, height));
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 minScreen = origin;
+    const ImVec2 maxScreen(origin.x + width, origin.y + height);
+    draw->PushClipRect(minScreen, maxScreen, true);
+    draw->AddRectFilled(minScreen, maxScreen, IM_COL32(13, 19, 27, 255), 8.0f);
+    draw->AddRect(minScreen, maxScreen, IM_COL32(56, 78, 99, 255), 8.0f, 0, 1.4f);
+
+    constexpr float xMin = -2.15f;
+    constexpr float xMax = -0.45f;
+    constexpr float yMin = 0.22f;
+    constexpr float yMax = 1.49f;
+    const float scale = std::min(
+        (width - 14.0f) / (xMax - xMin),
+        (height - 14.0f) / (yMax - yMin));
+    const float centerX = origin.x + width * 0.5f;
+    const float centerY = origin.y + height * 0.5f;
+    const float worldCenterX = (xMin + xMax) * 0.5f;
+    const float worldCenterY = (yMin + yMax) * 0.5f;
+    const auto map = [&](const float x, const float y) -> ImVec2
+    {
+        return ImVec2(
+            centerX + (x - worldCenterX) * scale,
+            centerY - (y - worldCenterY) * scale);
+    };
+
+    // Light world grid for a readable schematic, not part of the body graph.
+    for (float gx = -2.0f; gx <= -0.5f; gx += 0.5f)
+    {
+        draw->AddLine(map(gx, yMin), map(gx, yMax), IM_COL32(27, 39, 52, 255), 1.0f);
+    }
+    for (float gy = 0.25f; gy <= 1.25f; gy += 0.25f)
+    {
+        draw->AddLine(map(xMin, gy), map(xMax, gy), IM_COL32(27, 39, 52, 255), 1.0f);
+    }
+
+    const auto limb = [&](const ImVec2 a, const ImVec2 b, const ImU32 color, const float thickness)
+    {
+        draw->AddLine(a, b, IM_COL32(0, 0, 0, 190), thickness + 4.0f);
+        draw->AddLine(a, b, color, thickness);
+        draw->AddCircleFilled(a, thickness * 0.55f, color);
+        draw->AddCircleFilled(b, thickness * 0.55f, color);
+    };
+    const auto point = [&](const float px, const float py, const float angle, const float radius)
+    {
+        return ImVec2(px + std::cos(angle) * radius, py + std::sin(angle) * radius);
+    };
+    const auto mapPoint = [&](const ImVec2 p) { return map(p.x, p.y); };
+
+    const ImU32 hammerColor = IM_COL32(137, 151, 166, 255);
+    const bool triggerActive = view.triggerState != "Idle";
+    const ImU32 triggerColor = triggerActive
+        ? IM_COL32(242, 193, 78, 255)
+        : IM_COL32(74, 163, 223, 255);
+    const ImU32 searColor = IM_COL32(227, 139, 60, 255);
+    const ImU32 pinAColor = IM_COL32(242, 193, 78, 255);
+    const ImU32 pinBColor = IM_COL32(93, 242, 161, 255);
+
+    // Hammer is shown from its live Jolt hinge angle; it is background context
+    // for the trigger/sear four-bar rather than a drawn proxy.
+    const ImVec2 hammerTip = mapPoint(
+        point(view.hammerPivotX, view.hammerPivotY, view.hammerAngle, view.hammerLength));
+    limb(map(view.hammerPivotX, view.hammerPivotY), hammerTip, hammerColor, 8.0f);
+    draw->AddCircleFilled(map(view.hammerPivotX, view.hammerPivotY), 3.0f, hammerColor);
+
+    const ImVec2 triggerTip = mapPoint(
+        point(view.triggerPivotX, view.triggerPivotY, view.triggerAngle, view.triggerLength));
+    limb(map(view.triggerPivotX, view.triggerPivotY), triggerTip, triggerColor, 10.0f);
+    const ImVec2 searTip = mapPoint(
+        point(view.searPivotX, view.searPivotY, view.searAngle, view.searLength));
+    limb(map(view.searPivotX, view.searPivotY), searTip, searColor, 9.0f);
+
+    const ImVec2 pinA = map(view.triggerPinX, view.triggerPinY);
+    const ImVec2 pinB = map(view.searPinX, view.searPinY);
+    const ImVec2 linkMid((pinA.x + pinB.x) * 0.5f, (pinA.y + pinB.y) * 0.5f);
+    if (view.linkGeometryValid)
+    {
+        const float stretch = std::abs(view.linkDistance - view.linkRestLength);
+        const ImU32 linkColor = stretch < 0.01f
+            ? IM_COL32(93, 242, 161, 255)
+            : IM_COL32(255, 90, 95, 255);
+        draw->AddLine(pinA, pinB, IM_COL32(0, 0, 0, 190), 7.0f);
+        draw->AddLine(pinA, pinB, linkColor, 3.5f);
+        draw->AddCircleFilled(pinA, 4.5f, pinAColor);
+        draw->AddCircleFilled(pinB, 4.5f, pinBColor);
+        draw->AddCircle(pinA, 7.5f, linkColor, 12, 1.2f);
+        draw->AddCircle(pinB, 7.5f, linkColor, 12, 1.2f);
+    }
+
+    const float pivotRadius = 5.0f;
+    draw->AddCircleFilled(map(view.triggerPivotX, view.triggerPivotY), pivotRadius,
+                          IM_COL32(74, 163, 223, 255));
+    draw->AddCircleFilled(map(view.searPivotX, view.searPivotY), pivotRadius,
+                          IM_COL32(227, 139, 60, 255));
+    draw->AddCircleFilled(map(view.triggerPivotX, view.triggerPivotY), 2.0f,
+                          IM_COL32(13, 19, 27, 255));
+    draw->AddCircleFilled(map(view.searPivotX, view.searPivotY), 2.0f,
+                          IM_COL32(13, 19, 27, 255));
+
+    ImFont* font = ImGui::GetFont();
+    const ImU32 labelColor = IM_COL32(222, 232, 241, 255);
+    const auto tag = [&](const ImVec2 p, const char* text, const ImU32 color, const ImVec2 offset)
+    {
+        const ImVec2 size = font->CalcTextSizeA(12.0f, 1000.0f, 0.0f, text);
+        const ImVec2 at(p.x + offset.x, p.y + offset.y);
+        draw->AddRectFilled(
+            ImVec2(at.x - 3.0f, at.y - 1.0f),
+            ImVec2(at.x + size.x + 3.0f, at.y + size.y + 1.0f),
+            IM_COL32(9, 13, 19, 220), 3.0f);
+        draw->AddText(font, 12.0f, at, color, text);
+    };
+    const auto midpoint = [](const ImVec2 a, const ImVec2 b)
+    {
+        return ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f);
+    };
+    tag(midpoint(map(view.hammerPivotX, view.hammerPivotY), hammerTip),
+        "击锤", hammerColor, ImVec2(6.0f, -15.0f));
+    tag(midpoint(map(view.triggerPivotX, view.triggerPivotY), triggerTip),
+        "扳机", triggerColor, ImVec2(-30.0f, 5.0f));
+    tag(midpoint(map(view.searPivotX, view.searPivotY), searTip),
+        "阻铁", IM_COL32(255, 170, 72, 255), ImVec2(6.0f, -15.0f));
+    if (view.linkGeometryValid)
+    {
+        const float stretch = std::abs(view.linkDistance - view.linkRestLength);
+        const ImU32 linkColor = stretch < 0.01f
+            ? IM_COL32(93, 242, 161, 255)
+            : IM_COL32(255, 90, 95, 255);
+        tag(linkMid, "连杆 L", linkColor, ImVec2(-10.0f, 9.0f));
+    }
+    draw->AddText(font, 12.0f, ImVec2(pinA.x + 8.0f, pinA.y - 7.0f), pinAColor, "A");
+    draw->AddText(font, 12.0f, ImVec2(pinB.x + 8.0f, pinB.y - 7.0f), pinBColor, "B");
+    draw->AddText(font, 12.0f, ImVec2(map(view.triggerPivotX, view.triggerPivotY).x + 8.0f,
+                                      map(view.triggerPivotX, view.triggerPivotY).y - 7.0f),
+                  labelColor, "T");
+    draw->AddText(font, 12.0f, ImVec2(map(view.searPivotX, view.searPivotY).x + 8.0f,
+                                      map(view.searPivotX, view.searPivotY).y - 7.0f),
+                  labelColor, "S");
+    draw->AddText(font, 11.0f, ImVec2(origin.x + 8.0f, origin.y + 6.0f),
+                  IM_COL32(111, 134, 155, 255), "LIVE JOLT");
+    draw->PopClipRect();
+}
+
 } // namespace
 #endif
 
@@ -69,7 +218,8 @@ WorkbenchCommand Workbench::Draw(
     const HammerModuleView& hammerView,
     const BoltModuleView& boltView,
     const TriggerModuleView& triggerView,
-    const BulletModuleView& bulletView)
+    const BulletModuleView& bulletView,
+    const RealtimeFireView& realtimeFireView)
 {
 #if GUNFORGE_ENABLE_IMGUI
     if (!initialized_)
@@ -110,7 +260,105 @@ WorkbenchCommand Workbench::Draw(
     }
     ImGui::Separator();
 
-    if (ImGui::CollapsingHeader("击锤模块 · 行为包装配", ImGuiTreeNodeFlags_DefaultOpen))
+    if (realtimeFireView.active)
+    {
+        ImGui::PushID("realtime_fire_group");
+        ImGui::TextColored(
+            {0.55f, 0.92f, 0.62f, 1.0f},
+            realtimeFireView.linkExperiment
+                ? "四连杆实验 · 扳机 → 阻铁（实时物理映射）"
+                : "实时物理击发组 · 共享 Jolt 世界（实验）");
+        ImGui::Text("击锤 %s   扳机 %s   撞针 %s",
+                    realtimeFireView.hammerState.c_str(),
+                    realtimeFireView.triggerState.c_str(),
+                    realtimeFireView.pinState.c_str());
+        ImGui::Text("实时积分 %.3f s   事件 #%u   最近 %s",
+                    realtimeFireView.timeSeconds, realtimeFireView.eventCount,
+                    realtimeFireView.lastEventName.c_str());
+        ImGui::Text("击锤 %.3f rad   扳机 %.3f rad   撞针 %.3f",
+                    realtimeFireView.hammerAngle, realtimeFireView.triggerAngle,
+                    realtimeFireView.pinOffset);
+        if (realtimeFireView.linkExperiment)
+        {
+            ImGui::TextColored({1.0f, 0.67f, 0.30f, 1.0f},
+                               "阻铁 θs %.3f rad", realtimeFireView.searAngle);
+            ImGui::SameLine();
+            ImGui::Text("|AB| %.4f / L %.4f",
+                        realtimeFireView.linkDistance, realtimeFireView.linkRestLength);
+            if (realtimeFireView.linkGeometryValid)
+            {
+                DrawLiveFourBar(realtimeFireView);
+                ImGui::Text("A(%.3f, %.3f)  B(%.3f, %.3f)",
+                            realtimeFireView.triggerPinX, realtimeFireView.triggerPinY,
+                            realtimeFireView.searPinX, realtimeFireView.searPinY);
+                ImGui::TextDisabled("橙=阻铁  灰=击锤  蓝/金=扳机  绿=连杆");
+            }
+            else
+            {
+                ImGui::TextDisabled("四连杆几何尚未就绪");
+            }
+            if (ImGui::Button("切回稳定阻铁模式"))
+            {
+                command = WorkbenchCommand::UseRealtimeFireGroup;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("红杆=约束误差 >0.01");
+        }
+        else
+        {
+            ImGui::TextDisabled("四连杆实验暂停：击锤已改为下置短行程，连杆闩锁/销位待重新调参");
+        }
+        if (!realtimeFireView.notice.empty())
+        {
+            ImGui::TextWrapped("%s", realtimeFireView.notice.c_str());
+        }
+        if (ImGui::Button("待击"))
+        {
+            command = WorkbenchCommand::RealtimeCockHammer;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("扣下"))
+        {
+            command = WorkbenchCommand::RealtimePullTrigger;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("释放扳机"))
+        {
+            command = WorkbenchCommand::RealtimeReleaseTrigger;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("重置"))
+        {
+            command = WorkbenchCommand::RealtimeReset;
+        }
+        if (ImGui::Button("切回烘焙击发组"))
+        {
+            command = WorkbenchCommand::UseBakedFireGroup;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("H 待击/释放 · T 实时扣压");
+        ImGui::PopID();
+        ImGui::Separator();
+    }
+    else
+    {
+        ImGui::PushID("realtime_fire_toggle");
+        if (ImGui::Button("开始实时物理：扳机 + 击锤 + 撞针", {-1.0f, 28.0f}))
+        {
+            command = WorkbenchCommand::UseRealtimeFireGroup;
+        }
+        ImGui::TextDisabled("四连杆实验暂停调参中（击锤下置短行程几何已变更）");
+        if (!realtimeFireView.notice.empty())
+        {
+            ImGui::TextWrapped("%s", realtimeFireView.notice.c_str());
+        }
+        ImGui::TextDisabled("共享 Jolt 实时积分替代这三个烘焙包；枪机与子弹仍为行为包");
+        ImGui::PopID();
+        ImGui::Separator();
+    }
+
+    if (!realtimeFireView.active
+        && ImGui::CollapsingHeader("击锤模块 · 行为包装配", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PushID("hammer_module");
         if (hammerView.bakedActive)
@@ -242,7 +490,8 @@ WorkbenchCommand Workbench::Draw(
         ImGui::PopID();
     }
 
-    if (ImGui::CollapsingHeader("扳机模块 · 行为包装配", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!realtimeFireView.active
+        && ImGui::CollapsingHeader("扳机模块 · 行为包装配", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PushID("trigger_module");
         if (triggerView.bakedActive)
@@ -492,6 +741,7 @@ WorkbenchCommand Workbench::Draw(
     (void)boltView;
     (void)triggerView;
     (void)bulletView;
+    (void)realtimeFireView;
     return WorkbenchCommand::None;
 #endif
 }

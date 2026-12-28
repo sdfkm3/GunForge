@@ -1,6 +1,7 @@
 #include "physics/PhysicsWorld.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <iostream>
@@ -26,8 +27,11 @@
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Constraints/Constraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -84,10 +88,61 @@ bool AssertFailedImpl(const char* expression, const char* message, const char* f
 }
 #endif
 
+// Jolt's type/factory registry is process-global. More than one PhysicsWorld
+// now exists at the same time (application + isolated bakers + realtime
+// experiment), so own that registry with a small usage count instead of
+// unregistering it when the first world is torn down.
+int gJoltRuntimeUsers = 0;
+
+void AcquireJoltRuntime()
+{
+    if (gJoltRuntimeUsers == 0)
+    {
+        JPH::RegisterDefaultAllocator();
+        JPH::Trace = TraceImpl;
+#ifdef JPH_ENABLE_ASSERTS
+        JPH::AssertFailed = AssertFailedImpl;
+#endif
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+    }
+    ++gJoltRuntimeUsers;
+}
+
+void ReleaseJoltRuntime()
+{
+    if (gJoltRuntimeUsers <= 0)
+    {
+        return;
+    }
+    --gJoltRuntimeUsers;
+    if (gJoltRuntimeUsers == 0)
+    {
+        JPH::UnregisterTypes();
+        delete JPH::Factory::sInstance;
+        JPH::Factory::sInstance = nullptr;
+    }
+}
+
 namespace Layers
 {
 constexpr JPH::ObjectLayer NonMoving = 0;
 constexpr JPH::ObjectLayer Moving = 1;
+constexpr JPH::ObjectLayer ContactA = 2;
+constexpr JPH::ObjectLayer ContactB = 3;
+constexpr JPH::ObjectLayer ContactC = 4;
+}
+
+JPH::ObjectLayer ToObjectLayer(const PhysicsWorld::CollisionGroup group)
+{
+    switch (group)
+    {
+    case PhysicsWorld::CollisionGroup::ContactA: return Layers::ContactA;
+    case PhysicsWorld::CollisionGroup::ContactB: return Layers::ContactB;
+    case PhysicsWorld::CollisionGroup::ContactC: return Layers::ContactC;
+    case PhysicsWorld::CollisionGroup::Mechanism:
+    default: return Layers::Moving;
+    }
 }
 
 class BroadPhaseLayerInterface final : public JPH::BroadPhaseLayerInterface
@@ -136,11 +191,57 @@ public:
     bool ShouldCollide(const JPH::ObjectLayer object1, const JPH::ObjectLayer object2) const override
     {
         // Mechanism parts are kinematically linked to the frame and must not
-        // fight each other through contact constraints. Moving bodies only
-        // collide with the non-moving world; moving-vs-moving is reserved for
-        // future loose parts, which are not simulated yet.
-        return (object1 == Layers::Moving) != (object2 == Layers::Moving);
+        // fight each other through contact constraints. They (and contact-pair
+        // bodies) collide with the non-moving world. The allowed moving-vs-
+        // moving pairs are ContactA<->ContactB (hammer vs pin) and
+        // ContactA<->ContactC (hammer vs sear) for the realtime mechanism.
+        const bool nonMoving1 = object1 == Layers::NonMoving;
+        const bool nonMoving2 = object2 == Layers::NonMoving;
+        if (nonMoving1 != nonMoving2)
+        {
+            return true;
+        }
+        const bool hammerPin =
+            (object1 == Layers::ContactA && object2 == Layers::ContactB)
+            || (object1 == Layers::ContactB && object2 == Layers::ContactA);
+        const bool hammerSear =
+            (object1 == Layers::ContactA && object2 == Layers::ContactC)
+            || (object1 == Layers::ContactC && object2 == Layers::ContactA);
+        return hammerPin || hammerSear;
     }
+};
+
+class ContactCollector final : public JPH::ContactListener
+{
+public:
+    void OnContactAdded(
+        const JPH::Body& inBody1,
+        const JPH::Body& inBody2,
+        const JPH::ContactManifold&,
+        JPH::ContactSettings&) override
+    {
+        if (events != nullptr)
+        {
+            events->push_back(PhysicsWorld::BodyContact{
+                inBody1.GetID().GetIndexAndSequenceNumber() + 1,
+                inBody2.GetID().GetIndexAndSequenceNumber() + 1,
+            });
+        }
+    }
+
+    void OnContactRemoved(const JPH::SubShapeIDPair& inSubShapePair) override
+    {
+        if (removed != nullptr)
+        {
+            removed->push_back(PhysicsWorld::BodyContact{
+                inSubShapePair.GetBody1ID().GetIndexAndSequenceNumber() + 1,
+                inSubShapePair.GetBody2ID().GetIndexAndSequenceNumber() + 1,
+            });
+        }
+    }
+
+    std::vector<PhysicsWorld::BodyContact>* events = nullptr;
+    std::vector<PhysicsWorld::BodyContact>* removed = nullptr;
 };
 
 } // namespace
@@ -206,6 +307,9 @@ struct PhysicsWorld::Impl
     JPH::TempAllocatorImpl tempAllocator;
     JPH::JobSystemThreadPool jobSystem;
     JPH::PhysicsSystem physicsSystem;
+    ContactCollector contactCollector{};
+    std::vector<BodyContact> contactEvents;
+    std::vector<BodyContact> contactRemovedEvents;
 
     // Hidden static body that anchors both mechanism constraints. Its shape
     // sits far from the workbench and never participates in visible gameplay.
@@ -214,6 +318,7 @@ struct PhysicsWorld::Impl
     // PhysicsSystem does not own constraints. These references are declared
     // after physicsSystem so they are released before it shuts down.
     std::vector<JointBinding> joints;
+    std::vector<JPH::Ref<JPH::Constraint>> extraConstraints;
 
     BroadPhaseLayerInterface broadPhaseLayerInterface{};
     ObjectVsBroadPhaseLayerFilter objectVsBroadPhaseLayerFilter{};
@@ -238,13 +343,7 @@ bool PhysicsWorld::Initialize(const Settings& settings)
     paused_ = settings.startPaused;
     simulatedTime_ = 0.0f;
 
-    JPH::RegisterDefaultAllocator();
-    JPH::Trace = TraceImpl;
-#ifdef JPH_ENABLE_ASSERTS
-    JPH::AssertFailed = AssertFailedImpl;
-#endif
-    JPH::Factory::sInstance = new JPH::Factory();
-    JPH::RegisterTypes();
+    AcquireJoltRuntime();
 
     impl_ = std::make_unique<Impl>();
     impl_->physicsSystem.Init(
@@ -256,6 +355,9 @@ bool PhysicsWorld::Initialize(const Settings& settings)
         impl_->objectVsBroadPhaseLayerFilter,
         impl_->objectLayerPairFilter);
     impl_->physicsSystem.OptimizeBroadPhase();
+    impl_->contactCollector.events = &impl_->contactEvents;
+    impl_->contactCollector.removed = &impl_->contactRemovedEvents;
+    impl_->physicsSystem.SetContactListener(&impl_->contactCollector);
 
     initialized_ = true;
 
@@ -269,7 +371,8 @@ bool PhysicsWorld::Initialize(const Settings& settings)
     JPH::Body* anchorBody = bodyInterface.CreateBody(anchorSettings);
     if (anchorBody == nullptr)
     {
-        Shutdown();
+        impl_.reset();
+        ReleaseJoltRuntime();
         return false;
     }
     impl_->anchorBodyId = anchorBody->GetID();
@@ -284,6 +387,8 @@ void PhysicsWorld::Step(const float fixedDeltaSeconds)
         return;
     }
 
+    impl_->contactEvents.clear();
+    impl_->contactRemovedEvents.clear();
     impl_->physicsSystem.Update(
         fixedDeltaSeconds,
         settings_.collisionSteps,
@@ -299,9 +404,7 @@ void PhysicsWorld::Shutdown()
 
     if (initialized_)
     {
-        JPH::UnregisterTypes();
-        delete JPH::Factory::sInstance;
-        JPH::Factory::sInstance = nullptr;
+        ReleaseJoltRuntime();
     }
 
     initialized_ = false;
@@ -344,7 +447,11 @@ bool PhysicsWorld::CreateSliderBody(
     const float halfY,
     const float halfZ,
     const float mass,
-    unsigned int& outHandle)
+    unsigned int& outHandle,
+    const CollisionGroup collisionGroup,
+    const float centerY,
+    const float centerZ,
+    const float rotationZ)
 {
     outHandle = 0;
     if (!initialized_ || maxX <= minX || halfX <= 0.0f || halfY <= 0.0f
@@ -358,10 +465,10 @@ bool PhysicsWorld::CreateSliderBody(
 
     JPH::BodyCreationSettings bodySettings(
         new JPH::BoxShape(JPH::Vec3(halfX, halfY, halfZ)),
-        JPH::RVec3(clampedStartX, 1.0f, 0.0f),
-        JPH::Quat::sIdentity(),
+        JPH::RVec3(clampedStartX, centerY, centerZ),
+        JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), rotationZ),
         JPH::EMotionType::Dynamic,
-        Layers::Moving);
+        ToObjectLayer(collisionGroup));
     bodySettings.mGravityFactor = 0.0f; // the slider defines the motion axis
     bodySettings.mOverrideMassProperties =
         JPH::EOverrideMassProperties::CalculateInertia;
@@ -425,7 +532,8 @@ bool PhysicsWorld::CreateHammerBody(
     const float initialAngle,
     const float minAngle,
     const float maxAngle,
-    unsigned int& outHandle)
+    unsigned int& outHandle,
+    const CollisionGroup collisionGroup)
 {
     outHandle = 0;
     if (!initialized_ || length <= 0.0f || halfHeight <= 0.0f || halfDepth <= 0.0f
@@ -434,18 +542,28 @@ bool PhysicsWorld::CreateHammerBody(
         return false;
     }
 
-    // Jolt hinge limits must straddle zero. Here zero is the hinge's initial
-    // relative orientation, so check the range against the initial angle and
-    // keep the relative limits inside [-pi, pi].
-    const float relativeMin = minAngle - initialAngle;
-    const float relativeMax = maxAngle - initialAngle;
-    if (relativeMin > 0.0f || relativeMax < 0.0f
+    // Jolt hinge limits are relative to the bodies' initial relative
+    // orientation and must fit inside [-pi, pi]. A hammer can travel more than
+    // 180 degrees (e.g. vertical-down rest to well past vertical-up cocked),
+    // so when the absolute range is wider than that, build the hinge with its
+    // zero at the range midpoint and immediately place the body at the real
+    // initial pose. referenceAngle below is that hinge zero, not necessarily
+    // the displayed rest angle.
+    const float absoluteSpan = maxAngle - minAngle;
+    const float referenceAngle = (minAngle - initialAngle < -JPH::JPH_PI
+                                  || maxAngle - initialAngle > JPH::JPH_PI)
+        ? (minAngle + maxAngle) * 0.5f
+        : initialAngle;
+    const float relativeMin = minAngle - referenceAngle;
+    const float relativeMax = maxAngle - referenceAngle;
+    if (absoluteSpan <= 0.0f || absoluteSpan > 2.0f * JPH::JPH_PI
+        || relativeMin > 0.0f || relativeMax < 0.0f
         || relativeMin < -JPH::JPH_PI || relativeMax > JPH::JPH_PI)
     {
         return false;
     }
 
-    const JPH::Quat initialRotation = JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), initialAngle);
+    const JPH::Quat initialRotation = JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), referenceAngle);
     const JPH::Vec3 pivotOffset = initialRotation * JPH::Vec3(length * 0.5f, 0.0f, 0.0f);
     const JPH::RVec3 center(
         static_cast<float>(pivotX) + pivotOffset.GetX(),
@@ -458,7 +576,7 @@ bool PhysicsWorld::CreateHammerBody(
         center,
         initialRotation,
         JPH::EMotionType::Dynamic,
-        Layers::Moving);
+        ToObjectLayer(collisionGroup));
     bodySettings.mGravityFactor = 0.0f;
     bodySettings.mOverrideMassProperties =
         JPH::EOverrideMassProperties::CalculateInertia;
@@ -503,6 +621,132 @@ bool PhysicsWorld::CreateHammerBody(
     }
     impl_->physicsSystem.AddConstraint(rawConstraint);
 
+    if (std::abs(referenceAngle - initialAngle) > 1.0e-5f)
+    {
+        const JPH::Quat restRotation =
+            JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), initialAngle);
+        const JPH::Vec3 restOffset =
+            restRotation * JPH::Vec3(length * 0.5f, 0.0f, 0.0f);
+        bodyInterface.SetPositionAndRotation(
+            bodyId,
+            JPH::RVec3(pivotX + restOffset.GetX(), pivotY + restOffset.GetY(), restOffset.GetZ()),
+            restRotation,
+            JPH::EActivation::Activate);
+        bodyInterface.SetLinearVelocity(bodyId, JPH::Vec3::sZero());
+        bodyInterface.SetAngularVelocity(bodyId, JPH::Vec3::sZero());
+    }
+
+    Impl::JointBinding binding;
+    binding.bodyId = bodyId;
+    binding.constraint = rawConstraint;
+    binding.isSlider = false;
+    binding.referenceAngle = referenceAngle;
+    impl_->joints.push_back(std::move(binding));
+
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::CreateTriggerWithSearBody(
+    const float pivotX,
+    const float pivotY,
+    const float length,
+    const float halfHeight,
+    const float halfDepth,
+    const float mass,
+    const float initialAngle,
+    const float minAngle,
+    const float maxAngle,
+    const float searLength,
+    const float searHalfHeight,
+    const float searHalfDepth,
+    const float searLocalAngle,
+    unsigned int& outHandle)
+{
+    outHandle = 0;
+    if (!initialized_ || length <= 0.0f || halfHeight <= 0.0f || halfDepth <= 0.0f
+        || mass <= 0.0f || searLength <= 0.0f || searHalfHeight <= 0.0f
+        || searHalfDepth <= 0.0f || !std::isfinite(searLocalAngle))
+    {
+        return false;
+    }
+    const float relativeMin = minAngle - initialAngle;
+    const float relativeMax = maxAngle - initialAngle;
+    if (relativeMin > 0.0f || relativeMax < 0.0f
+        || relativeMin < -JPH::JPH_PI || relativeMax > JPH::JPH_PI)
+    {
+        return false;
+    }
+
+    JPH::Ref<JPH::StaticCompoundShapeSettings> compound =
+        new JPH::StaticCompoundShapeSettings();
+    compound->AddShape(
+        JPH::Vec3(length * 0.5f, 0.0f, 0.0f),
+        JPH::Quat::sIdentity(),
+        new JPH::BoxShape(JPH::Vec3(length * 0.5f, halfHeight, halfDepth)));
+    compound->AddShape(
+        JPH::Vec3(
+            std::cos(searLocalAngle) * searLength * 0.5f,
+            std::sin(searLocalAngle) * searLength * 0.5f,
+            0.0f),
+        JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), searLocalAngle),
+        new JPH::BoxShape(JPH::Vec3(searLength * 0.5f, searHalfHeight, searHalfDepth)));
+    const JPH::ShapeSettings::ShapeResult shapeResult = compound->Create();
+    if (shapeResult.HasError())
+    {
+        return false;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::BodyCreationSettings bodySettings(
+        shapeResult.Get(),
+        JPH::RVec3(pivotX, pivotY, 0.0f),
+        JPH::Quat::sRotation(JPH::Vec3::sAxisZ(), initialAngle),
+        JPH::EMotionType::Dynamic,
+        Layers::ContactC);
+    bodySettings.mGravityFactor = 0.0f;
+    bodySettings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+    bodySettings.mMassPropertiesOverride.mMass = mass;
+    bodySettings.mAllowSleeping = false;
+
+    JPH::Body* body = bodyInterface.CreateBody(bodySettings);
+    if (body == nullptr)
+    {
+        return false;
+    }
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, JPH::EActivation::Activate);
+
+    JPH::HingeConstraintSettings hingeSettings;
+    hingeSettings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    hingeSettings.mPoint1 = hingeSettings.mPoint2 = JPH::RVec3(pivotX, pivotY, 0.0f);
+    hingeSettings.mHingeAxis1 = hingeSettings.mHingeAxis2 = JPH::Vec3::sAxisZ();
+    hingeSettings.mNormalAxis1 = hingeSettings.mNormalAxis2 = JPH::Vec3::sAxisX();
+    hingeSettings.mLimitsMin = relativeMin;
+    hingeSettings.mLimitsMax = relativeMax;
+    hingeSettings.mMaxFrictionTorque = 0.0f;
+    hingeSettings.mMotorSettings.SetTorqueLimit(std::max(50.0f, mass * 400.0f));
+
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {impl_->anchorBodyId, bodyId};
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* anchorBody = bodyLocks.GetBody(0);
+        JPH::Body* triggerBody = bodyLocks.GetBody(1);
+        if (anchorBody != nullptr && triggerBody != nullptr)
+        {
+            rawConstraint = hingeSettings.Create(*anchorBody, *triggerBody);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        bodyInterface.RemoveBody(bodyId);
+        bodyInterface.DestroyBody(bodyId);
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+
     Impl::JointBinding binding;
     binding.bodyId = bodyId;
     binding.constraint = rawConstraint;
@@ -512,6 +756,55 @@ bool PhysicsWorld::CreateHammerBody(
 
     outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
     return true;
+}
+
+bool PhysicsWorld::CreateStaticBox(
+    const float centerX,
+    const float centerY,
+    const float centerZ,
+    const float halfX,
+    const float halfY,
+    const float halfZ,
+    unsigned int& outHandle)
+{
+    outHandle = 0;
+    if (!initialized_ || halfX <= 0.0f || halfY <= 0.0f || halfZ <= 0.0f
+        || !std::isfinite(centerX) || !std::isfinite(centerY)
+        || !std::isfinite(centerZ) || !std::isfinite(halfX)
+        || !std::isfinite(halfY) || !std::isfinite(halfZ))
+    {
+        return false;
+    }
+
+    JPH::BodyCreationSettings bodySettings(
+        new JPH::BoxShape(JPH::Vec3(halfX, halfY, halfZ)),
+        JPH::RVec3(centerX, centerY, centerZ),
+        JPH::Quat::sIdentity(),
+        JPH::EMotionType::Static,
+        Layers::NonMoving);
+    bodySettings.mAllowSleeping = false;
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::Body* body = bodyInterface.CreateBody(bodySettings);
+    if (body == nullptr)
+    {
+        return false;
+    }
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, JPH::EActivation::DontActivate);
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+const std::vector<PhysicsWorld::BodyContact>& PhysicsWorld::GetContactEvents() const
+{
+    static const std::vector<BodyContact> empty;
+    return initialized_ && impl_ ? impl_->contactEvents : empty;
+}
+
+const std::vector<PhysicsWorld::BodyContact>& PhysicsWorld::GetContactRemovedEvents() const
+{
+    static const std::vector<BodyContact> empty;
+    return initialized_ && impl_ ? impl_->contactRemovedEvents : empty;
 }
 
 void PhysicsWorld::ReleaseBody(const unsigned int handle)
@@ -539,6 +832,61 @@ void PhysicsWorld::ReleaseBody(const unsigned int handle)
         bodyInterface.RemoveBody(bodyId);
         bodyInterface.DestroyBody(bodyId);
     }
+}
+
+bool PhysicsWorld::SetBodyCollisionGroup(
+    const unsigned int handle, const CollisionGroup collisionGroup)
+{
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+    impl_->physicsSystem.GetBodyInterface().SetObjectLayer(
+        JPH::BodyID(handle - 1), ToObjectLayer(collisionGroup));
+    return true;
+}
+
+bool PhysicsWorld::CreateDistanceLink(
+    const unsigned int handleA,
+    const float worldPointAX,
+    const float worldPointAY,
+    const unsigned int handleB,
+    const float worldPointBX,
+    const float worldPointBY,
+    const float distance)
+{
+    if (!IsValidBody(handleA) || !IsValidBody(handleB) || handleA == handleB
+        || !(distance > 0.0f) || !std::isfinite(distance))
+    {
+        return false;
+    }
+
+    JPH::DistanceConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = JPH::RVec3(worldPointAX, worldPointAY, 0.0f);
+    settings.mPoint2 = JPH::RVec3(worldPointBX, worldPointBY, 0.0f);
+    settings.mMinDistance = distance;
+    settings.mMaxDistance = distance;
+
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {JPH::BodyID(handleA - 1), JPH::BodyID(handleB - 1)};
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* bodyA = bodyLocks.GetBody(0);
+        JPH::Body* bodyB = bodyLocks.GetBody(1);
+        if (bodyA != nullptr && bodyB != nullptr)
+        {
+            rawConstraint = settings.Create(*bodyA, *bodyB);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+    impl_->extraConstraints.emplace_back(rawConstraint);
+    return true;
 }
 
 bool PhysicsWorld::IsValidBody(const unsigned int handle) const

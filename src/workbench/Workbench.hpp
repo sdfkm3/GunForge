@@ -31,6 +31,13 @@ enum class WorkbenchCommand
     ResetBulletModule,
     UseLiveBullet,
     UseBakedBullet,
+    UseRealtimeFireGroup,
+    UseRealtimeFireLinkGroup,
+    UseBakedFireGroup,
+    RealtimeCockHammer,
+    RealtimePullTrigger,
+    RealtimeReleaseTrigger,
+    RealtimeReset,
 };
 
 struct HammerModuleView
@@ -89,6 +96,40 @@ struct BulletModuleView
     bool canLaunch = false;
 };
 
+struct RealtimeFireView
+{
+    bool active = false;
+    bool available = false;
+    std::string hammerState;
+    std::string triggerState;
+    std::string pinState;
+    std::string lastEventName;
+    std::string notice;
+    float timeSeconds = 0.0f;
+    float hammerAngle = 0.0f;
+    float triggerAngle = 0.0f;
+    float searAngle = 0.0f;
+    float pinOffset = 0.0f;
+    float triggerPinX = 0.0f;
+    float triggerPinY = 0.0f;
+    float searPinX = 0.0f;
+    float searPinY = 0.0f;
+    float linkDistance = 0.0f;
+    float linkRestLength = 0.0f;
+    float triggerPivotX = -0.85f;
+    float triggerPivotY = 0.66f;
+    float triggerLength = 0.40f;
+    float searPivotX = -1.85f;
+    float searPivotY = 0.70f;
+    float searLength = 0.70f;
+    float hammerPivotX = -1.35f;
+    float hammerPivotY = 1.00f;
+    float hammerLength = 0.50f;
+    bool linkExperiment = false;
+    bool linkGeometryValid = false;
+    unsigned int eventCount = 0;
+};
+
 class Workbench
 {
 public:
@@ -100,7 +141,8 @@ public:
                           const HammerModuleView& hammerView,
                           const BoltModuleView& boltView,
                           const TriggerModuleView& triggerView,
-                          const BulletModuleView& bulletView);
+                          const BulletModuleView& bulletView,
+                          const RealtimeFireView& realtimeFireView);
     void Shutdown();
 
 private:

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(GunForge VERSION 0.0.10 LANGUAGES CXX)
+project(GunForge VERSION 0.1.8 LANGUAGES CXX)
 
 option(GUNFORGE_BUILD_TESTS "Build GunForge tests" ON)
 option(GUNFORGE_ENABLE_IMGUI "Enable the Dear ImGui workbench" ON)
@@ -150,6 +150,7 @@ add_library(GunForgeHammerCore STATIC
     src/modules/HammerAssembly.cpp
     src/modules/HammerModule.cpp
     src/modules/HammerPlayback.cpp
+    src/modules/RealtimeFireMechanism.cpp
     src/modules/TriggerAssembly.cpp
     src/modules/TriggerModule.cpp
     src/physics/PhysicsWorld.cpp
@@ -178,6 +179,14 @@ if(MSVC)
     target_compile_options(GunForgeBoltBake PRIVATE /W4 /permissive- /utf-8)
 else()
     target_compile_options(GunForgeBoltBake PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(GunForgeRealtimeLab src/modules/RealtimeLabMain.cpp)
+target_link_libraries(GunForgeRealtimeLab PRIVATE GunForgeHammerCore)
+if(MSVC)
+    target_compile_options(GunForgeRealtimeLab PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(GunForgeRealtimeLab PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(GUNFORGE_BUILD_TESTS)
@@ -249,4 +258,24 @@ if(GUNFORGE_BUILD_TESTS)
     endif()
 
     add_test(NAME TriggerBulletBehavior COMMAND GunForgeTriggerBulletTests)
+
+    add_executable(GunForgeIntegratedEventChainTests tests/IntegratedEventChainTests.cpp)
+    target_link_libraries(GunForgeIntegratedEventChainTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeIntegratedEventChainTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeIntegratedEventChainTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME IntegratedEventChain COMMAND GunForgeIntegratedEventChainTests)
+
+    add_executable(GunForgeRealtimeMechanismTests tests/RealtimeFireMechanismTests.cpp)
+    target_link_libraries(GunForgeRealtimeMechanismTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeRealtimeMechanismTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeRealtimeMechanismTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME RealtimeFireMechanism COMMAND GunForgeRealtimeMechanismTests)
 endif()

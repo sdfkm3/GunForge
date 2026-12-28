@@ -115,11 +115,9 @@ const std::string& TriggerAssembly::GetInvalidReason() const
 void TriggerAssembly::SetIdlePose()
 {
     pose_ = TriggerPose{};
-    const TriggerSample rest = SampleTriggerTrack(*package_, 0.0);
     pose_.angle = package_->design.restAngle;
     pose_.angularVelocity = 0.0f;
     pose_.collisionBoxes = ComputeTriggerCollisionBoxes(package_->design, pose_.angle);
-    (void)rest;
 }
 
 void TriggerAssembly::SetPoseFromTime(const double trackTime)

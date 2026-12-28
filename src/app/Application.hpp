@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -13,6 +14,7 @@
 #include "modules/BulletModule.hpp"
 #include "modules/HammerAssembly.hpp"
 #include "modules/HammerModule.hpp"
+#include "modules/RealtimeFireMechanism.hpp"
 #include "modules/TriggerAssembly.hpp"
 #include "modules/TriggerModule.hpp"
 #include "physics/PhysicsWorld.hpp"
@@ -102,6 +104,17 @@ private:
     void ResetBakedBullet();
     void AdvanceBakedBullet(float deltaSeconds);
     [[nodiscard]] BulletModuleView BuildBulletModuleView() const;
+    [[nodiscard]] bool IsRealtimeFireActive() const;
+    bool ActivateRealtimeFireGroup();
+    bool SwitchRealtimeFireGroup(bool linkExperiment);
+    void DeactivateRealtimeFireGroup();
+    bool CockRealtimeHammer();
+    bool PullRealtimeTrigger();
+    bool ReleaseRealtimeTrigger();
+    void ResetRealtimeFireGroup();
+    void AdvanceRealtimeFireGroup(float deltaSeconds);
+    void HandleRealtimeHammerToggle();
+    [[nodiscard]] RealtimeFireView BuildRealtimeFireView() const;
     void HandleWorkbenchCommand(WorkbenchCommand command);
     [[nodiscard]] HammerModuleView BuildHammerModuleView() const;
     void HandleBoltMouseDrag();
@@ -166,6 +179,11 @@ private:
     BulletBehaviorPackage bulletPackage_{};
     std::optional<BulletAssembly> bulletAssembly_;
     std::string bulletModuleNotice_;
+    std::unique_ptr<RealtimeFireMechanism> realtimeFire_;
+    bool realtimeFireActive_ = false;
+    bool realtimeLinkExperiment_ = false;
+    std::size_t realtimeEventCursor_ = 0;
+    std::string realtimeFireNotice_;
     bool spentCaseInChamber_ = false;
     EjectedCaseFx ejectedCase_{};
     float firedFlash_ = 0.0f;

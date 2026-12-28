@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 namespace gunforge
 {
@@ -8,11 +9,28 @@ namespace gunforge
 class PhysicsWorld
 {
 public:
+    // Mechanism bodies live in "Mechanism" and only collide with the static
+    // world (as before). ContactA/ContactB (hammer/pin) and ContactA/ContactC
+    // (hammer/sear) form explicit moving-vs-moving pairs for live experiments.
+    enum class CollisionGroup
+    {
+        Mechanism,
+        ContactA,
+        ContactB,
+        ContactC,
+    };
+
     struct Settings
     {
         int fixedStepsPerSecond = 240;
         int collisionSteps = 1;
         bool startPaused = false;
+    };
+
+    struct BodyContact
+    {
+        unsigned int bodyA = 0;
+        unsigned int bodyB = 0;
     };
 
     PhysicsWorld();
@@ -51,7 +69,11 @@ public:
         float halfY,
         float halfZ,
         float mass,
-        unsigned int& outHandle);
+        unsigned int& outHandle,
+        CollisionGroup collisionGroup = CollisionGroup::Mechanism,
+        float centerY = 1.0f,
+        float centerZ = 0.0f,
+        float rotationZ = 0.0f);
     bool CreateHammerBody(
         float pivotX,
         float pivotY,
@@ -62,8 +84,49 @@ public:
         float initialAngle,
         float minAngle,
         float maxAngle,
+        unsigned int& outHandle,
+        CollisionGroup collisionGroup = CollisionGroup::Mechanism);
+    // Static obstacle that collides with all non-static contact groups.
+    // Used for the realtime primer boundary.
+    bool CreateStaticBox(
+        float centerX,
+        float centerY,
+        float centerZ,
+        float halfX,
+        float halfY,
+        float halfZ,
+        unsigned int& outHandle);
+    // Optional compound trigger lever + attached sear arm (body-local X lever,
+    // sear arm starting at the hinge at searLocalAngle); ContactC layer.
+    bool CreateTriggerWithSearBody(
+        float pivotX,
+        float pivotY,
+        float length,
+        float halfHeight,
+        float halfDepth,
+        float mass,
+        float initialAngle,
+        float minAngle,
+        float maxAngle,
+        float searLength,
+        float searHalfHeight,
+        float searHalfDepth,
+        float searLocalAngle,
         unsigned int& outHandle);
     void ReleaseBody(unsigned int handle);
+    // Changes which collision filter group a body belongs to. Used by the
+    // realtime sear to stay disengaged while the hammer cocks/falls.
+    bool SetBodyCollisionGroup(unsigned int handle, CollisionGroup collisionGroup);
+    // Rigid distance link (constant rod length) between world-space anchor
+    // points on two existing dynamic bodies. Used for the trigger->sear link.
+    bool CreateDistanceLink(
+        unsigned int handleA,
+        float worldPointAX,
+        float worldPointAY,
+        unsigned int handleB,
+        float worldPointBX,
+        float worldPointBY,
+        float distance);
 
     [[nodiscard]] bool IsValidBody(unsigned int handle) const;
     // -1 = invalid handle, else JPH::EMotionType (0 static, 1 kinematic, 2 dynamic)
@@ -79,6 +142,12 @@ public:
     [[nodiscard]] float GetBodyAngleZ(unsigned int handle) const;
     [[nodiscard]] float GetBodyAngularVelocityZ(unsigned int handle) const;
     [[nodiscard]] float GetSimulatedTime() const;
+    // Pairs that gained a real Jolt contact during the most recent Step.
+    // Filled by OnContactAdded; cleared at the start of every Step.
+    [[nodiscard]] const std::vector<BodyContact>& GetContactEvents() const;
+    // Pairs whose last contact manifold disappeared during the most recent
+    // Step (OnContactRemoved). Also cleared at the start of every Step.
+    [[nodiscard]] const std::vector<BodyContact>& GetContactRemovedEvents() const;
 
     // Slider limits are world-space X positions. If the new range no longer
     // contains the constraint origin the slider is rebuilt at the clamped

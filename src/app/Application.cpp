@@ -102,8 +102,11 @@ Font LoadChineseHudFont()
         "循环 +1",
         "击锤：行为包装配（碰撞盒）",
         "击锤：实时 Jolt 铰链",
+        "击锤：实时物理 · 扳机与撞针共享 Jolt 世界",
         "枪机：行为包装配（含撞针）",
         "枪机：实时 Jolt 滑块",
+        "扳机：行为包实时按键实时物理 | 子弹：行为包实时闪光",
+        "四连杆实验 · 阻铁 扳机 击锤 连杆",
         "未知",
         "空仓",
         "进弹",
@@ -408,7 +411,14 @@ int Application::Run()
                 }
             }
 
-            if (bakedHammerActive_)
+            if (IsRealtimeFireActive())
+            {
+                // Shared realtime Jolt world: trigger, hammer and firing pin
+                // are integrated and coupled inside this one call. No baked
+                // hammer frame track is advanced in this mode.
+                AdvanceRealtimeFireGroup(kFixedDeltaSeconds);
+            }
+            else if (bakedHammerActive_)
             {
                 // Baked hammer: advance the cached module timeline, not the
                 // Jolt hinge. A firing-pin proxy contact later in this step
@@ -440,7 +450,10 @@ int Application::Run()
             AdvanceBakedBoltGroup(kFixedDeltaSeconds);
             // Trigger.Break may schedule hammer release in this very step;
             // RefreshInputFromMechanism then sees the resulting shot pending.
-            AdvanceBakedTrigger(kFixedDeltaSeconds);
+            if (!IsRealtimeFireActive())
+            {
+                AdvanceBakedTrigger(kFixedDeltaSeconds);
+            }
             AdvanceBakedBullet(kFixedDeltaSeconds);
 
             RefreshInputFromMechanism(input);
@@ -486,6 +499,7 @@ int Application::Run()
         // forward offset comes from the pin-strike track; in live mode the old
         // FiringCycle-driven visual fallback is kept.
         const bool hammerStriking = lastResult_.state == FiringCycleState::Firing;
+        const bool realtimeFire = IsRealtimeFireActive() && realtimeFire_;
         const bool bakedBolt = IsBakedBoltActive();
         const BoltGroupDesign& boltRenderDesign =
             bakedBolt && boltAssembly_ ? boltPackage_.design : kDefaultBoltGroupDesign;
@@ -497,7 +511,12 @@ int Application::Run()
             : tuning_.boltRearX;
         bool pinInFlight = false;
         float pinForwardOffset = 0.0f;
-        if (bakedBolt && boltAssembly_)
+        if (realtimeFire)
+        {
+            pinForwardOffset = realtimeFire_->GetPinOffset();
+            pinInFlight = realtimeFire_->GetPinState() != RealtimePinState::Rest;
+        }
+        else if (bakedBolt && boltAssembly_)
         {
             pinForwardOffset = boltAssembly_->GetPinOffset();
             const BoltGroupState pinState = boltAssembly_->GetState();
@@ -603,13 +622,14 @@ int Application::Run()
         }
 
         // Hammer lever: pivot at rear of receiver, thumb piece at the tip
-        const bool bakedHammer = IsBakedHammerActive();
-        const HammerDesign& hammerRenderDesign =
-            bakedHammer && hammerAssembly_ ? hammerPackage_.design : kDefaultHammerDesign;
-        const float hammerRestAngle = bakedHammer
+        const bool bakedHammer = IsBakedHammerActive() && !realtimeFire;
+        const HammerDesign& hammerRenderDesign = realtimeFire
+            ? realtimeFire_->GetDesign().hammer
+            : (bakedHammer && hammerAssembly_ ? hammerPackage_.design : kDefaultHammerDesign);
+        const float hammerRestAngle = (bakedHammer || realtimeFire)
             ? hammerRenderDesign.restAngle
             : tuning_.hammerRestAngle;
-        const float hammerCockedAngle = bakedHammer
+        const float hammerCockedAngle = (bakedHammer || realtimeFire)
             ? hammerRenderDesign.cockedAngle
             : tuning_.hammerCockedAngle;
         const float hammerGrabX =
@@ -621,7 +641,8 @@ int Application::Run()
         const Vector3 hammerTip3{hammerTip.x, hammerTip.y, 0.0f};
         const bool hammerCocked = toggles_.hammerCocked;
         const Color hammerColor = kColorHammer;
-        const bool hammerHovered = !bakedHammer && IsMouseOverHammer();
+        const bool hammerHovered =
+            !bakedHammer && !realtimeFire && IsMouseOverHammer();
 
         // Hammer swing sector: always-on motion range indicator
         const Color sectorColor{kColorHammer.r, kColorHammer.g, kColorHammer.b, 110};
@@ -657,7 +678,7 @@ int Application::Run()
         // Baked hammer module: overlay the exported proxy boxes and the
         // neighbouring firing-pin proxy. These are not debug-only shapes: the
         // assembly runtime actually tests the head box against this pin box.
-        if (bakedHammerActive_ && hammerAssembly_)
+        if (bakedHammer && hammerAssembly_)
         {
             const HammerPlaybackPose& pose = hammerAssembly_->GetPose();
             const CollisionBox& pin = hammerAssembly_->GetFiringPinBox();
@@ -677,21 +698,63 @@ int Application::Run()
                 struckHighlight ? RED : (pinContact ? ORANGE : Color{255, 140, 60, 255}));
         }
 
+        if (realtimeFire)
+        {
+            const HammerDesign& liveHammer = realtimeFire_->GetDesign().hammer;
+            const auto liveBoxes = ComputeHammerCollisionBoxes(
+                liveHammer, realtimeFire_->GetHammerAngle());
+            const CollisionBox livePinProbe = MakeHammerFiringPinProbe(liveHammer);
+            const bool pinContact = CollisionBoxesOverlap(
+                liveBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)], livePinProbe);
+            const bool struckHighlight =
+                realtimeFire_->GetHammerState() == RealtimeHammerState::Struck;
+            const bool fallingHighlight =
+                realtimeFire_->GetHammerState() == RealtimeHammerState::Falling;
+            DrawCollisionBoxWireframe(
+                liveBoxes[static_cast<std::size_t>(HammerProxyIndex::Shank)],
+                {90, 220, 170, 200});
+            DrawCollisionBoxWireframe(
+                liveBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
+                struckHighlight ? RED : (pinContact || fallingHighlight ? ORANGE : GOLD));
+            DrawCollisionBoxWireframe(
+                livePinProbe,
+                struckHighlight ? RED : (pinContact ? ORANGE : Color{255, 140, 60, 255}));
+        }
+
         if (bakedBolt && boltAssembly_)
         {
             const BoltGroupPose& pose = boltAssembly_->GetPose();
             const BoltGroupState boltState = boltAssembly_->GetState();
-            pinInFlight = boltState == BoltGroupState::PinDriving
-                || boltState == BoltGroupState::PinReturning;
+            if (!realtimeFire)
+            {
+                pinInFlight = boltState == BoltGroupState::PinDriving
+                    || boltState == BoltGroupState::PinReturning;
+            }
             DrawCollisionBoxWireframe(
                 pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::Body)],
                 {90, 170, 255, 190});
             DrawCollisionBoxWireframe(
                 pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::Handle)],
                 {120, 200, 255, 180});
-            DrawCollisionBoxWireframe(
-                pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::PinAtRest)],
-                pinInFlight ? RED : GOLD);
+            if (realtimeFire)
+            {
+                const CollisionBox livePinBox{
+                    boltPositionX_ + boltRenderDesign.pinRestLocalX + pinForwardOffset,
+                    1.0f,
+                    0.0f,
+                    boltRenderDesign.pinHalfX,
+                    boltRenderDesign.pinHalfY,
+                    boltRenderDesign.pinHalfZ,
+                    0.0f,
+                };
+                DrawCollisionBoxWireframe(livePinBox, pinInFlight ? RED : GOLD);
+            }
+            else
+            {
+                DrawCollisionBoxWireframe(
+                    pose.collisionBoxes[static_cast<std::size_t>(BoltProxyIndex::PinAtRest)],
+                    pinInFlight ? RED : GOLD);
+            }
         }
 
         if (IsBakedBulletActive() && bulletAssembly_)
@@ -742,10 +805,13 @@ int Application::Run()
                  ejecting ? YELLOW : kColorEjector);
 
         // Sear: rises to hold a cocked hammer, drops out of the way on trigger
-        const bool bakedTrigger = IsBakedTriggerActive() && triggerAssembly_;
-        const bool triggerPulled = bakedTrigger
+        const bool bakedTrigger =
+            IsBakedTriggerActive() && triggerAssembly_ && !realtimeFire;
+        const bool triggerPulled = realtimeFire
+            ? realtimeFire_->GetTriggerState() != RealtimeTriggerState::Idle
+            : (bakedTrigger
             ? triggerAssembly_->GetState() != TriggerAssemblyState::Idle
-            : IsKeyDown(KEY_T);
+            : IsKeyDown(KEY_T));
         const float searLift = (hammerCocked && !triggerPulled) ? 0.06f : -0.04f;
         DrawCube({-1.12f, 0.72f + searLift, 0.0f}, 0.12f, 0.12f, 0.14f,
                  kColorSear);
@@ -753,11 +819,23 @@ int Application::Run()
         // Trigger lever pivots under the receiver when pulled. With the baked
         // trigger package its hinge angle comes from TriggerAssembly, so
         // Break, bottom-out and return are visible frame-by-frame.
-        const TriggerDesign& triggerRenderDesign = bakedTrigger
-            ? triggerPackage_.design
-            : kDefaultTriggerDesign;
+        const TriggerDesign& triggerRenderDesign = realtimeFire
+            ? realtimeFire_->GetDesign().trigger
+            : (bakedTrigger ? triggerPackage_.design : kDefaultTriggerDesign);
         float triggerAngle = triggerRenderDesign.restAngle;
-        if (bakedTrigger)
+        if (realtimeFire)
+        {
+            triggerAngle = realtimeFire_->GetTriggerAngle();
+            const auto liveTriggerBoxes =
+                ComputeTriggerCollisionBoxes(triggerRenderDesign, triggerAngle);
+            DrawCollisionBoxWireframe(
+                liveTriggerBoxes[static_cast<std::size_t>(TriggerProxyIndex::Lever)],
+                {120, 190, 255, 180});
+            DrawCollisionBoxWireframe(
+                liveTriggerBoxes[static_cast<std::size_t>(TriggerProxyIndex::Shoe)],
+                triggerPulled ? GOLD : Color{240, 196, 95, 200});
+        }
+        else if (bakedTrigger)
         {
             triggerAngle = triggerAssembly_->GetPose().angle;
             DrawCollisionBoxWireframe(
@@ -784,6 +862,44 @@ int Application::Run()
         DrawLine3D({triggerPivotX, triggerPivotY, 0.0f}, triggerTip,
                    triggerPulled ? GOLD : kColorTrigger);
         DrawSphere(triggerTip, 0.06f, triggerPulled ? GOLD : kColorTrigger);
+
+        if (realtimeFire && realtimeLinkExperiment_ && realtimeFire_)
+        {
+            // Live mechanical mapping: the sear arm, the two DistanceConstraint
+            // anchor pins and the rigid link rod are placed from the Jolt body
+            // angles/positions read back this frame. Nothing here is baked.
+            const RealtimeMechanismDesign& liveDesign = realtimeFire_->GetDesign();
+            const float liveSearAngle = realtimeFire_->GetSearAngle();
+            const Vector3 searPivot{liveDesign.searPivotX, liveDesign.searPivotY, 0.0f};
+            const Vector3 searTip{
+                searPivot.x + liveDesign.searLength * std::cos(liveSearAngle),
+                searPivot.y + liveDesign.searLength * std::sin(liveSearAngle),
+                0.0f,
+            };
+            DrawCylinderEx(searPivot, searTip, 0.030f, 0.026f, 10, Color{235, 148, 66, 255});
+            DrawSphere(searPivot, 0.050f, Color{130, 78, 34, 255});
+            DrawSphere(searPivot, 0.026f, ORANGE);
+
+            const Vector3 pinA{
+                liveDesign.trigger.pivotX
+                    + liveDesign.triggerSearLinkRadius * std::cos(realtimeFire_->GetTriggerAngle()),
+                liveDesign.trigger.pivotY
+                    + liveDesign.triggerSearLinkRadius * std::sin(realtimeFire_->GetTriggerAngle()),
+                0.0f,
+            };
+            const Vector3 pinB{
+                liveDesign.searPivotX
+                    + liveDesign.searLinkRadius * std::cos(liveSearAngle),
+                liveDesign.searPivotY
+                    + liveDesign.searLinkRadius * std::sin(liveSearAngle),
+                0.0f,
+            };
+            DrawCylinderEx(pinA, pinB, 0.018f, 0.018f, 8, Color{95, 245, 165, 255});
+            DrawSphere(pinA, 0.048f, Color{242, 193, 78, 255});
+            DrawSphere(pinB, 0.048f, Color{95, 245, 165, 255});
+            DrawSphere(pinA, 0.025f, Color{70, 55, 20, 255});
+            DrawSphere(pinB, 0.025f, Color{25, 75, 50, 255});
+        }
 
         const auto drawCartridge = [](const Vector3 center, const bool live)
         {
@@ -854,7 +970,7 @@ int Application::Run()
 
         // Left HUD card: the workbench docks on the right, so these never
         // cover each other on the default 1280x720 viewport.
-        DrawRectangleRounded({14.0f, 14.0f, 360.0f, 142.0f}, 0.16f, 8, {14, 16, 22, 220});
+        DrawRectangleRounded({14.0f, 14.0f, 360.0f, 164.0f}, 0.16f, 8, {14, 16, 22, 220});
         DrawTextEx(hudFont, "GunForge 机构原型", {28, 24}, 20, 1, RAYWHITE);
         DrawTextEx(hudFont, TextFormat("状态：%s", ToString(lastResult_.state)),
                    {28, 52}, 18, 1, GetStateColor(lastResult_.state));
@@ -871,20 +987,87 @@ int Application::Run()
         {
             DrawTextEx(hudFont, "循环 +1", {188, 78}, 18, 1, GREEN);
         }
-        DrawTextEx(hudFont,
-                   bakedHammerActive_ ? "击锤：行为包装配（碰撞盒）"
-                                      : "击锤：实时 Jolt 铰链",
-                   {28, 104}, 16, 1, bakedHammerActive_ ? GOLD : SKYBLUE);
+        DrawTextEx(
+            hudFont,
+            IsRealtimeFireActive()
+                ? "击锤：实时物理 · 扳机与撞针共享 Jolt 世界"
+                : (bakedHammerActive_ ? "击锤：行为包装配（碰撞盒）"
+                                      : "击锤：实时 Jolt 铰链"),
+            {28, 104}, 16, 1,
+            IsRealtimeFireActive() ? LIME : (bakedHammerActive_ ? GOLD : SKYBLUE));
         DrawTextEx(hudFont,
                    IsBakedBoltActive() ? "枪机：行为包装配（含撞针）"
                                        : "枪机：实时 Jolt 滑块",
                    {28, 125}, 16, 1, IsBakedBoltActive() ? GOLD : SKYBLUE);
+        DrawTextEx(
+            hudFont,
+            TextFormat(
+                "扳机：%s | 子弹：%s",
+                IsRealtimeFireActive() ? "实时物理"
+                                       : (IsBakedTriggerActive() ? "行为包" : "实时按键"),
+                IsBakedBulletActive() ? "行为包" : "实时闪光"),
+            {28, 146},
+            16,
+            1,
+            ((IsBakedTriggerActive() || IsRealtimeFireActive()) && IsBakedBulletActive())
+                ? (IsRealtimeFireActive() ? LIME : GOLD)
+                : SKYBLUE);
 
         DrawTextEx(hudFont,
                    "右键 环绕 | 滚轮 缩放 | 左键 拖枪机(实时模式) | B 枪机换端"
                    " | R 装弹 | 按住 T 扣扳机 | H 击锤切换 | X 抽壳 | E 抛壳 | U 强制开锁",
                    {18, static_cast<float>(GetScreenHeight()) - 24.0f},
                    14, 1, LIGHTGRAY);
+
+        if (IsRealtimeFireActive() && realtimeLinkExperiment_ && realtimeFire_)
+        {
+            // Billboard labels for the live four-bar parts. These are
+            // screen-space tags on top of the 3D geometry, not substitute
+            // bodies: the orange sear/link/pins underneath come from Jolt.
+            const RealtimeMechanismDesign& liveDesign = realtimeFire_->GetDesign();
+            const float tagHammerAngle = realtimeFire_->GetHammerAngle();
+            const float tagTriggerAngle = realtimeFire_->GetTriggerAngle();
+            const float tagSearAngle = realtimeFire_->GetSearAngle();
+            const auto labelAt = [&](const float wx, const float wy, const char* text,
+                                     const Color color, const Vector2 offset)
+            {
+                const Vector2 screen = GetWorldToScreen({wx, wy, 0.0f}, camera_);
+                const Vector2 textSize = MeasureTextEx(hudFont, text, 17, 1);
+                const Vector2 at{screen.x + offset.x, screen.y + offset.y};
+                DrawRectangleRounded({at.x - 4, at.y - 2, textSize.x + 8, textSize.y + 4},
+                                     0.3f, 4, Color{10, 14, 20, 210});
+                DrawTextEx(hudFont, text, at, 17, 1, color);
+            };
+
+            const float hammerMidX = liveDesign.hammer.pivotX
+                + std::cos(tagHammerAngle) * liveDesign.hammer.length * 0.58f;
+            const float hammerMidY = liveDesign.hammer.pivotY
+                + std::sin(tagHammerAngle) * liveDesign.hammer.length * 0.58f;
+            labelAt(hammerMidX, hammerMidY, "击锤", Color{170, 185, 200, 255}, {8, -20});
+
+            const float triggerMidX = liveDesign.trigger.pivotX
+                + std::cos(tagTriggerAngle) * liveDesign.trigger.length * 0.55f;
+            const float triggerMidY = liveDesign.trigger.pivotY
+                + std::sin(tagTriggerAngle) * liveDesign.trigger.length * 0.55f;
+            labelAt(triggerMidX, triggerMidY, "扳机", Color{110, 190, 245, 255}, {12, 4});
+
+            const float searMidX = liveDesign.searPivotX
+                + std::cos(tagSearAngle) * liveDesign.searLength * 0.52f;
+            const float searMidY = liveDesign.searPivotY
+                + std::sin(tagSearAngle) * liveDesign.searLength * 0.52f;
+            labelAt(searMidX, searMidY, "阻铁", Color{255, 170, 72, 255}, {8, -22});
+
+            const float triggerPinX = liveDesign.trigger.pivotX
+                + liveDesign.triggerSearLinkRadius * std::cos(tagTriggerAngle);
+            const float triggerPinY = liveDesign.trigger.pivotY
+                + liveDesign.triggerSearLinkRadius * std::sin(tagTriggerAngle);
+            const float searPinX = liveDesign.searPivotX
+                + liveDesign.searLinkRadius * std::cos(tagSearAngle);
+            const float searPinY = liveDesign.searPivotY
+                + liveDesign.searLinkRadius * std::sin(tagSearAngle);
+            labelAt((triggerPinX + searPinX) * 0.5f, (triggerPinY + searPinY) * 0.5f,
+                    "连杆", Color{105, 245, 172, 255}, {6, -24});
+        }
 
         const WorkbenchCommand workbenchCommand = workbench_.Draw(
             ToString(lastResult_.state),
@@ -894,7 +1077,8 @@ int Application::Run()
             BuildHammerModuleView(),
             BuildBoltModuleView(),
             BuildTriggerModuleView(),
-            BuildBulletModuleView());
+            BuildBulletModuleView(),
+            BuildRealtimeFireView());
         if (workbenchCommand != WorkbenchCommand::None)
         {
             HandleWorkbenchCommand(workbenchCommand);
@@ -981,7 +1165,11 @@ void Application::UpdatePhysicalReadbacks()
             boltPositionX_, tuning_.boltRearX, tuning_.boltForwardX);
     }
 
-    if (IsBakedHammerActive())
+    if (IsRealtimeFireActive())
+    {
+        hammerAngle_ = realtimeFire_->GetHammerAngle();
+    }
+    else if (IsBakedHammerActive())
     {
         hammerAngle_ = hammerAssembly_->GetPose().angle;
     }
@@ -1024,7 +1212,34 @@ void Application::RefreshInputFromMechanism(MechanismStepInput& input)
     UpdatePhysicalReadbacks();
     const bool triggerBreakPulse = triggerBreakPulse_;
     triggerBreakPulse_ = false;
-    if (IsBakedHammerActive())
+    if (IsRealtimeFireActive())
+    {
+        // Same contact-driven cycle adapter as the baked hammer path, but the
+        // logical hammer state comes from the shared realtime Jolt world.
+        // The realtime trigger supplies Break internally; its PrimerStruck
+        // event is the only firing pulse that reaches the cycle machine.
+        bool logicalCocked = false;
+        if (bakedPrimerPulse_)
+        {
+            input.triggerPressed = true;
+            logicalCocked = true;
+            bakedPrimerPulse_ = false;
+            bakedShotPending_ = false;
+        }
+        else if (bakedShotPending_)
+        {
+            input.triggerPressed = false;
+            logicalCocked = true;
+        }
+        else
+        {
+            logicalCocked =
+                realtimeFire_->GetHammerState() == RealtimeHammerState::Cocked;
+            input.triggerPressed = false;
+        }
+        toggles_.hammerCocked = logicalCocked;
+    }
+    else if (IsBakedHammerActive())
     {
         // A trigger-caused shot keeps the cycle machine logically cocked and
         // suppresses its trigger until the firing pin reaches the primer stop.
@@ -1123,7 +1338,8 @@ void Application::HandleMechanismResult(const MechanismStepResult& result)
         // Mixed mode: live Jolt hammer + baked bolt group. The round has
         // already fired via the trigger state machine; play the pin track as
         // the matching firing-pin response without emitting a second shot.
-        if (!IsBakedHammerActive() && IsBakedBoltActive() && boltAssembly_
+        if (!IsRealtimeFireActive() && !IsBakedHammerActive()
+            && IsBakedBoltActive() && boltAssembly_
             && boltAssembly_->GetState() == BoltGroupState::Closed)
         {
             boltAssembly_->StrikeFiringPin();
@@ -1257,6 +1473,13 @@ bool Application::ApplyHammerPackageToPrototype(const HammerBehaviorPackage& pac
                 "击锤装配器拒绝了该行为包：" + validation.GetInvalidReason(), false);
             return false;
         }
+    }
+
+    // Applying a hammer package returns the hammer to baked playback. The
+    // realtime trio cannot be mixed with a baked hammer, so leave it cleanly.
+    if (IsRealtimeFireActive())
+    {
+        DeactivateRealtimeFireGroup();
     }
 
     hammerPackage_ = std::move(candidate);
@@ -1452,7 +1675,7 @@ void Application::HandleWorkbenchCommand(const WorkbenchCommand command)
         ReleaseBakedHammer(true);
         break;
     case WorkbenchCommand::RebakeModules:
-        if (bakedHammerActive_)
+        if (bakedHammerActive_ && !IsRealtimeFireActive())
         {
             ActivateBakedHammer();
         }
@@ -1460,7 +1683,7 @@ void Application::HandleWorkbenchCommand(const WorkbenchCommand command)
         {
             ActivateBakedBoltGroup();
         }
-        if (bakedTriggerActive_ && boltModeSwitchAllowed)
+        if (bakedTriggerActive_ && boltModeSwitchAllowed && !IsRealtimeFireActive())
         {
             ActivateBakedTrigger();
         }
@@ -1540,6 +1763,32 @@ void Application::HandleWorkbenchCommand(const WorkbenchCommand command)
         break;
     case WorkbenchCommand::LaunchBulletModule:
         LaunchBakedBullet();
+        break;
+    case WorkbenchCommand::UseRealtimeFireGroup:
+        SwitchRealtimeFireGroup(false);
+        break;
+    case WorkbenchCommand::UseRealtimeFireLinkGroup:
+        SwitchRealtimeFireGroup(true);
+        break;
+    case WorkbenchCommand::UseBakedFireGroup:
+        DeactivateRealtimeFireGroup();
+        break;
+    case WorkbenchCommand::RealtimeCockHammer:
+        CockRealtimeHammer();
+        break;
+    case WorkbenchCommand::RealtimePullTrigger:
+        PullRealtimeTrigger();
+        break;
+    case WorkbenchCommand::RealtimeReleaseTrigger:
+        ReleaseRealtimeTrigger();
+        break;
+    case WorkbenchCommand::RealtimeReset:
+        if (!boltModeSwitchAllowed)
+        {
+            realtimeFireNotice_ = "请先完成当前循环，再重置实时物理击发组。";
+            break;
+        }
+        ResetRealtimeFireGroup();
         break;
     case WorkbenchCommand::None:
         break;
@@ -1797,6 +2046,10 @@ bool Application::ApplyTriggerPackageToPrototype(const TriggerBehaviorPackage& p
             return false;
         }
     }
+    if (IsRealtimeFireActive())
+    {
+        DeactivateRealtimeFireGroup();
+    }
     triggerPackage_ = std::move(candidate);
     triggerAssembly_.reset();
     triggerAssembly_.emplace(triggerPackage_);
@@ -2013,6 +2266,251 @@ BulletModuleView Application::BuildBulletModuleView() const
     return view;
 }
 
+bool Application::IsRealtimeFireActive() const
+{
+    return realtimeFireActive_ && realtimeFire_ != nullptr;
+}
+
+bool Application::ActivateRealtimeFireGroup()
+{
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        realtimeFireNotice_ = "请先完成当前循环，再切换到实时物理击发组。";
+        return false;
+    }
+    if (IsRealtimeFireActive())
+    {
+        return true;
+    }
+
+    // Main-app realtime mode uses the explicit contact pairing. The optional
+    // link experiment adds the real trigger->sear DistanceConstraint; it is
+    // selected explicitly from the workbench and never silently enabled.
+    RealtimeMechanismDesign design = MakeContactFireMechanismDesign();
+    design.useSearLinkConstraint = realtimeLinkExperiment_;
+    auto mechanism = std::make_unique<RealtimeFireMechanism>(design);
+    std::string error;
+    if (!mechanism->Initialize(&error))
+    {
+        realtimeFireNotice_ = "实时物理初始化失败：" + error;
+        return false;
+    }
+
+    realtimeFire_ = std::move(mechanism);
+    realtimeFireActive_ = true;
+    realtimeEventCursor_ = 0;
+    realtimeFireNotice_.clear();
+    triggerKeyPulled_ = false;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    triggerBreakPulse_ = false;
+    // The bolt's baked pin track is not used while the realtime group owns
+    // the firing pin. Reset the bolt group so its pose is closed and its pin
+    // proxy is at rest before we switch the visible pin to the live value.
+    ResetBakedBoltGroup();
+    UpdatePhysicalReadbacks();
+    return true;
+}
+
+bool Application::SwitchRealtimeFireGroup(const bool linkExperiment)
+{
+    if (linkExperiment)
+    {
+        realtimeFireNotice_ =
+            "四连杆实验暂停：击锤已改为下置短行程，连杆闩锁与销位待重新调参。";
+        return false;
+    }
+    if (IsRealtimeFireActive() && realtimeLinkExperiment_ == linkExperiment)
+    {
+        return true;
+    }
+    if (!IsStableCycleState(firingCycle_.GetState()))
+    {
+        realtimeFireNotice_ = linkExperiment
+            ? "请先完成当前循环，再切换到四连杆实验。"
+            : "请先完成当前循环，再切换到稳定实时击发组。";
+        return false;
+    }
+    if (IsRealtimeFireActive())
+    {
+        DeactivateRealtimeFireGroup();
+    }
+    realtimeLinkExperiment_ = linkExperiment;
+    if (!ActivateRealtimeFireGroup())
+    {
+        realtimeLinkExperiment_ = false;
+        return false;
+    }
+    return true;
+}
+
+void Application::DeactivateRealtimeFireGroup()
+{
+    if (!IsRealtimeFireActive())
+    {
+        return;
+    }
+    realtimeFireActive_ = false;
+    realtimeLinkExperiment_ = false;
+    realtimeFire_.reset();
+    realtimeEventCursor_ = 0;
+    realtimeFireNotice_.clear();
+    triggerKeyPulled_ = false;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    triggerBreakPulse_ = false;
+    // Hidden baked assemblies may have held a stale Cocked/Held state from
+    // before the experiment. Start both clean when returning to baked mode.
+    ResetBakedHammer();
+    ResetBakedTrigger();
+    UpdatePhysicalReadbacks();
+}
+
+bool Application::CockRealtimeHammer()
+{
+    return IsRealtimeFireActive() && realtimeFire_->CockHammer();
+}
+
+bool Application::PullRealtimeTrigger()
+{
+    if (!IsRealtimeFireActive())
+    {
+        return false;
+    }
+    triggerKeyPulled_ = false;
+    return realtimeFire_->PullTrigger();
+}
+
+bool Application::ReleaseRealtimeTrigger()
+{
+    if (!IsRealtimeFireActive())
+    {
+        return false;
+    }
+    triggerKeyPulled_ = false;
+    return realtimeFire_->ReleaseTrigger();
+}
+
+void Application::ResetRealtimeFireGroup()
+{
+    if (!IsRealtimeFireActive())
+    {
+        return;
+    }
+    realtimeFire_->Reset();
+    realtimeEventCursor_ = 0;
+    triggerKeyPulled_ = false;
+    bakedShotPending_ = false;
+    bakedPrimerPulse_ = false;
+    triggerBreakPulse_ = false;
+    UpdatePhysicalReadbacks();
+}
+
+void Application::AdvanceRealtimeFireGroup(const float deltaSeconds)
+{
+    if (!IsRealtimeFireActive())
+    {
+        return;
+    }
+    realtimeFire_->Advance(deltaSeconds);
+    const auto& events = realtimeFire_->GetEvents();
+    for (; realtimeEventCursor_ < events.size(); ++realtimeEventCursor_)
+    {
+        const RealtimeMechanismEvent& event = events[realtimeEventCursor_];
+        if (event.type == RealtimeMechanismEventType::TriggerBreak)
+        {
+            if (firingCycle_.GetState() == FiringCycleState::Cocked)
+            {
+                bakedShotPending_ = true;
+                bakedPrimerPulse_ = false;
+            }
+        }
+        else if (event.type == RealtimeMechanismEventType::PrimerStruck
+                 && bakedShotPending_)
+        {
+            bakedPrimerPulse_ = true;
+        }
+    }
+}
+
+void Application::HandleRealtimeHammerToggle()
+{
+    if (!IsRealtimeFireActive())
+    {
+        return;
+    }
+    switch (realtimeFire_->GetHammerState())
+    {
+    case RealtimeHammerState::Rest:
+    case RealtimeHammerState::Struck:
+        realtimeFire_->CockHammer();
+        break;
+    case RealtimeHammerState::Cocked:
+        realtimeFire_->ReleaseHammer();
+        break;
+    case RealtimeHammerState::Cocking:
+    case RealtimeHammerState::Falling:
+        break;
+    }
+}
+
+RealtimeFireView Application::BuildRealtimeFireView() const
+{
+    RealtimeFireView view{};
+    view.active = IsRealtimeFireActive();
+    view.available = view.active;
+    view.notice = realtimeFireNotice_;
+    view.linkExperiment = realtimeLinkExperiment_;
+    if (view.active)
+    {
+        view.hammerState = ToString(realtimeFire_->GetHammerState());
+        view.triggerState = ToString(realtimeFire_->GetTriggerState());
+        view.pinState = ToString(realtimeFire_->GetPinState());
+        view.lastEventName = realtimeFire_->GetEvents().empty()
+            ? "无"
+            : ToString(realtimeFire_->GetEvents().back().type);
+        view.timeSeconds = static_cast<float>(realtimeFire_->GetTimeSeconds());
+        view.hammerAngle = realtimeFire_->GetHammerAngle();
+        view.triggerAngle = realtimeFire_->GetTriggerAngle();
+        view.searAngle = realtimeFire_->GetSearAngle();
+        view.pinOffset = realtimeFire_->GetPinOffset();
+        view.eventCount = static_cast<unsigned int>(realtimeFire_->GetEvents().size());
+        const RealtimeMechanismDesign& design = realtimeFire_->GetDesign();
+        view.triggerPivotX = design.trigger.pivotX;
+        view.triggerPivotY = design.trigger.pivotY;
+        view.triggerLength = design.trigger.length;
+        view.searPivotX = design.searPivotX;
+        view.searPivotY = design.searPivotY;
+        view.searLength = design.searLength;
+        view.hammerPivotX = design.hammer.pivotX;
+        view.hammerPivotY = design.hammer.pivotY;
+        view.hammerLength = design.hammer.length;
+        view.triggerPinX = design.trigger.pivotX
+            + design.triggerSearLinkRadius * std::cos(view.triggerAngle);
+        view.triggerPinY = design.trigger.pivotY
+            + design.triggerSearLinkRadius * std::sin(view.triggerAngle);
+        view.searPinX = design.searPivotX
+            + design.searLinkRadius * std::cos(view.searAngle);
+        view.searPinY = design.searPivotY
+            + design.searLinkRadius * std::sin(view.searAngle);
+        view.linkDistance = std::hypot(
+            view.triggerPinX - view.searPinX, view.triggerPinY - view.searPinY);
+        const float restTriggerPinX = design.trigger.pivotX
+            + design.triggerSearLinkRadius * std::cos(design.trigger.restAngle);
+        const float restTriggerPinY = design.trigger.pivotY
+            + design.triggerSearLinkRadius * std::sin(design.trigger.restAngle);
+        const float restSearPinX = design.searPivotX
+            + design.searLinkRadius * std::cos(design.searRestAngle);
+        const float restSearPinY = design.searPivotY
+            + design.searLinkRadius * std::sin(design.searRestAngle);
+        view.linkRestLength = std::hypot(
+            restTriggerPinX - restSearPinX, restTriggerPinY - restSearPinY);
+        view.linkGeometryValid =
+            realtimeLinkExperiment_ && design.useSearLinkConstraint;
+    }
+    return view;
+}
+
 MechanismStepInput Application::BuildMechanismInput()
 {
     UpdatePhysicalReadbacks();
@@ -2068,7 +2566,11 @@ MechanismStepInput Application::BuildMechanismInput()
     }
     if (IsKeyPressed(KEY_H))
     {
-        if (IsBakedHammerActive())
+        if (IsRealtimeFireActive())
+        {
+            HandleRealtimeHammerToggle();
+        }
+        else if (IsBakedHammerActive())
         {
             HandleBakedHammerToggle();
         }
@@ -2082,7 +2584,25 @@ MechanismStepInput Application::BuildMechanismInput()
             hammerFalling_ = false;
         }
     }
-    if (IsBakedTriggerActive() && triggerAssembly_)
+    if (IsRealtimeFireActive() && realtimeFire_)
+    {
+        if (IsKeyDown(KEY_T))
+        {
+            if (realtimeFire_->GetTriggerState() == RealtimeTriggerState::Idle
+                && realtimeFire_->PullTrigger())
+            {
+                triggerKeyPulled_ = true;
+            }
+        }
+        else if (triggerKeyPulled_
+                 && (realtimeFire_->GetTriggerState() == RealtimeTriggerState::Pulling
+                     || realtimeFire_->GetTriggerState() == RealtimeTriggerState::Held))
+        {
+            triggerKeyPulled_ = false;
+            realtimeFire_->ReleaseTrigger();
+        }
+    }
+    else if (IsBakedTriggerActive() && triggerAssembly_)
     {
         if (IsKeyDown(KEY_T))
         {
@@ -2102,7 +2622,8 @@ MechanismStepInput Application::BuildMechanismInput()
     // Live-trigger fallback keeps the old direct sear-release path. With a
     // baked trigger, AdvanceBakedTrigger() emits Break and that event releases
     // the hammer instead of the raw key becoming a shot command.
-    if (!IsBakedTriggerActive() && IsBakedHammerActive() && hammerAssembly_
+    if (!IsRealtimeFireActive() && !IsBakedTriggerActive()
+        && IsBakedHammerActive() && hammerAssembly_
         && hammerAssembly_->GetState() == HammerAssemblyState::Cocked
         && firingCycle_.GetState() == FiringCycleState::Cocked
         && IsKeyDown(KEY_T))
@@ -2156,12 +2677,18 @@ bool Application::IsMouseOverBolt() const
 
 Vector2 Application::GetHammerTipWorld() const
 {
-    const HammerDesign& design = IsBakedHammerActive()
-        ? hammerPackage_.design
-        : kDefaultHammerDesign;
+    const HammerDesign* design = &kDefaultHammerDesign;
+    if (IsRealtimeFireActive())
+    {
+        design = &realtimeFire_->GetDesign().hammer;
+    }
+    else if (IsBakedHammerActive())
+    {
+        design = &hammerPackage_.design;
+    }
     return {
-        design.pivotX + design.length * std::cos(hammerAngle_),
-        design.pivotY + design.length * std::sin(hammerAngle_),
+        design->pivotX + design->length * std::cos(hammerAngle_),
+        design->pivotY + design->length * std::sin(hammerAngle_),
     };
 }
 
