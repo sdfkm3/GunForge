@@ -94,8 +94,9 @@ constexpr float kPinImpactTolerance = 0.004f;
         return fail("sear contact mode requires contact constraints and positive sear geometry");
     }
     if (design.useSearLinkConstraint
-        && (!design.useSearContactConstraints || design.triggerSearLinkRadius <= 0.01f
-            || design.triggerSearLinkRadius >= design.trigger.length
+        && (!design.useSearContactConstraints
+            || std::abs(design.triggerSearLinkRadius) <= 0.01f
+            || std::abs(design.triggerSearLinkRadius) >= design.trigger.length
             || design.searLinkRadius == 0.0f))
     {
         return fail("sear link mode requires contact mode and non-zero link anchor radii");
@@ -170,6 +171,10 @@ RealtimeMechanismDesign MakeContactFireMechanismDesign()
     // mainspring is correspondingly stiffer so the vertical hammer still
     // drives the short, light pin all the way to the primer stop.
     design.hammer.springStiffness = 40.0f;
+    // The linked four-bar needs enough fingertip torque to carry the sear
+    // through its loaded release travel; 3 N*m stalled near -0.906 rad on some
+    // solver/idle branches, 8 N*m releases reliably on all tested durations.
+    design.triggerFingerTorque = 8.0f;
     design.searMass = 2.0f;
     // Hammer sits below the bore axis. Its pivot is lowered to y=0.50 while
     // the lever keeps length 0.50, so vertical-up (restAngle=+pi/2) puts the
@@ -195,6 +200,15 @@ RealtimeMechanismDesign MakeContactFireMechanismDesign()
     design.searLength = 0.30f;
     design.searRestAngle = -1.57079632679f;
     design.searPulledAngle = -0.90f;
+    // Trigger/sear four-bar for the reseated pivots T(-0.85,0.66),
+    // S(-1.30,0.86). The trigger anchor sits on the opposite crank tail
+    // (rT=-0.20) and the sear anchor sits along the pawl arm (rS=+0.14).
+    // Endpoint solve matches the short link L=0.363 at rest (-1.02,-pi/2)
+    // and pulled (-1.48,-0.90). Transmission angle is ~69-72 degrees (never
+    // near a toggle), unlike the rejected rT=+0.28/rS=-0.20 branch whose
+    // 175-degree pulled pose changed assembly branch after ~0.8 s of idle.
+    design.triggerSearLinkRadius = -0.20f;
+    design.searLinkRadius = 0.14f;
     return design;
 }
 
@@ -436,6 +450,8 @@ bool RealtimeFireMechanism::Initialize(std::string* errorMessage)
     searEngageRequested_ = false;
     hammerSettling_ = false;
     hammerSettleSteps_ = 0;
+    linkAbortRecovery_ = false;
+    linkCockedSettledAngle_ = 0.0f;
     events_.clear();
     initialized_ = true;
     return true;
@@ -481,6 +497,8 @@ void RealtimeFireMechanism::BeginHammerFall()
     searEngageRequested_ = false;
     hammerSettling_ = false;
     hammerSettleSteps_ = 0;
+    linkAbortRecovery_ = false;
+    linkCockedSettledAngle_ = 0.0f;
     if (useSearContactConstraints_ && searHandle_ != 0)
     {
         world_.SetBodyCollisionGroup(
@@ -509,6 +527,8 @@ bool RealtimeFireMechanism::CockHammer()
     searEngageRequested_ = false;
     hammerSettling_ = false;
     hammerSettleSteps_ = 0;
+    linkAbortRecovery_ = false;
+    linkCockedSettledAngle_ = 0.0f;
     if (useSearContactConstraints_ && searHandle_ != 0)
     {
         world_.SetBodyCollisionGroup(
@@ -525,6 +545,14 @@ bool RealtimeFireMechanism::PullTrigger()
     }
     triggerState_ = RealtimeTriggerState::Pulling;
     breakIssued_ = false;
+    if (useSearLinkConstraint_ && linkAbortRecovery_ && hammerHandle_ != 0)
+    {
+        // The recovery servo held the hammer while the cranks reseated.
+        // Release that hold now so the mainspring loads the real sear contact
+        // for this fresh pull.
+        world_.StopBody(hammerHandle_);
+        linkAbortRecovery_ = false;
+    }
     if (useSearLinkConstraint_ && searHandle_ != 0)
     {
         // Leave the idle holding servo before a finger pull: during Pulling/
@@ -543,6 +571,18 @@ bool RealtimeFireMechanism::ReleaseTrigger()
     if (triggerState_ == RealtimeTriggerState::Pulling
         || triggerState_ == RealtimeTriggerState::Held)
     {
+        if (useSearLinkConstraint_ && hammerState_ == RealtimeHammerState::Cocked
+            && !breakIssued_)
+        {
+            // Early abort while the linked sear still carries the mainspring:
+            // keep the hammer unloaded by the servo until trigger + sear have
+            // returned to their rest branch, otherwise the load backdrives the
+            // linkage to the wrong equilibrium and the hammer drops part-way.
+            linkAbortRecovery_ = true;
+            linkAbortHoldAngle_ = linkCockedSettledAngle_ > 0.0f
+                ? linkCockedSettledAngle_
+                : world_.GetBodyAngleZ(hammerHandle_);
+        }
         triggerState_ = RealtimeTriggerState::Returning;
         return true;
     }
@@ -669,14 +709,23 @@ void RealtimeFireMechanism::StepFixed()
     }
     else if (hammerState_ == RealtimeHammerState::Cocked)
     {
-        if (useSearLinkConstraint_ && triggerState_ == RealtimeTriggerState::Returning)
+        if (useSearLinkConstraint_
+            && (triggerState_ == RealtimeTriggerState::Returning || linkAbortRecovery_))
         {
+            if (linkAbortRecovery_)
+            {
+                world_.SetHammerServoTarget(
+                    hammerHandle_, linkAbortHoldAngle_, design_.hammer.cockingSpeed);
+            }
+            else
+            {
             // Early-abort return assist: unload the sear with the cocking
             // servo while the trigger/sear train travels back to its rest
             // branch. Once the trigger is Idle, mainspring load returns to
             // the sear contact.
             world_.SetHammerServoTarget(
                 hammerHandle_, design_.hammer.cockedAngle, design_.hammer.cockingSpeed);
+            }
         }
         else if (useSearContactConstraints_ && searEngaged_)
         {
@@ -833,13 +882,13 @@ void RealtimeFireMechanism::StepFixed()
                     ? world_.GetBodyAngleZ(searHandle_)
                     : design_.searRestAngle;
                 if (searEngageRequested_ && !searEngaged_
-                    && searAngleAfter >= design_.searRestAngle - 0.10f
+                    && searAngleAfter <= design_.searRestAngle + 0.10f
                     && searHandle_ != 0)
                 {
                     // The trigger return spring has brought the linked sear
-                    // near its rest angle. Only now restore hammer/sear contact
-                    // so the hammer is caught at a well-supported sear pose,
-                    // not halfway back at an over-cammed transient angle.
+                    // back down to its rest seat (new geometry retracts toward
+                    // less-negative angles). Only now restore hammer/sear
+                    // contact so the hammer is caught at a well-supported seat.
                     world_.SetBodyCollisionGroup(
                         searHandle_, PhysicsWorld::CollisionGroup::ContactC);
                 }
@@ -876,12 +925,17 @@ void RealtimeFireMechanism::StepFixed()
                     world_.StopBody(hammerHandle_);
                 }
                 ++hammerSettleSteps_;
-                if (hammerSettleSteps_ >= 24
+                const int requiredSettleSteps = useSearLinkConstraint_ ? 96 : 24;
+                if (hammerSettleSteps_ >= requiredSettleSteps
                     && std::abs(hammerOmegaAfter) <= 0.5f
                     && hammerAngleAfter >= design_.hammer.cockedAngle - 0.30f)
                 {
                     hammerState_ = RealtimeHammerState::Cocked;
                     world_.StopBody(hammerHandle_);
+                    if (useSearLinkConstraint_)
+                    {
+                        linkCockedSettledAngle_ = hammerAngleAfter;
+                    }
                     Emit(RealtimeMechanismEventType::HammerCocked, hammerOmegaAfter);
                 }
             }

@@ -413,6 +413,106 @@ std::optional<HammerBehaviorPackage> BakeHammerBehavior(
     return package;
 }
 
+std::optional<HammerBehaviorPackage> BakeBlueprintHammerBehaviorFromAssembly(
+    const PaintedPartAssembly& source, const int hammerPartId, const float springStiffness,
+    const float springDamping, const float cockingSweepRadians, const float holdSeconds,
+    const float settleSeconds, HammerDesign* outDesign, std::string* errorMessage)
+{
+    const auto fail = [&](const std::string& message) -> std::optional<HammerBehaviorPackage> {
+        if (errorMessage != nullptr) *errorMessage = message;
+        return std::nullopt;
+    };
+    if (errorMessage != nullptr) errorMessage->clear();
+    if (!std::isfinite(cockingSweepRadians) || cockingSweepRadians < 0.2f
+        || cockingSweepRadians >= 3.13f || !std::isfinite(springStiffness)
+        || springStiffness <= 0.0f || !std::isfinite(springDamping) || springDamping < 0.0f
+        || !std::isfinite(holdSeconds) || holdSeconds < 0.0f
+        || !std::isfinite(settleSeconds) || settleSeconds < 0.0f)
+    {
+        return fail("蓝图击锤参数无效：待击行程需 0.2..3.13 rad、弹簧刚度>0、阻尼/保持/稳定时间>=0");
+    }
+    const std::vector<PaintedGunPart> parts = source.GetParts();
+    const PaintedGunPart* hammer = nullptr;
+    for (const PaintedGunPart& part : parts) if (part.id == hammerPartId) hammer = &part;
+    if (hammer == nullptr) return fail("找不到当前选中的蓝图击锤零件");
+    if (hammer->boxes.empty()) return fail("击锤零件需要至少一个碰撞箱才能参与 Jolt 求解");
+    if (hammer->fixed) return fail("击锤零件被勾选为“固定”，不会摆动；请取消固定");
+    int pivotEndpoint = 0;
+    for (const PaintedConnection& c : source.GetConnections())
+    {
+        if (c.enabled && c.kind == PaintedConnectionKind::Hinge
+            && c.partA == hammerPartId && c.partB == 0)
+        {
+            pivotEndpoint = c.endpointA;
+            break;
+        }
+    }
+    if (pivotEndpoint == 0) return fail("击锤零件需要一个机架铰链（端点 A 固定到机架）作为枢轴");
+    float poseX = 0, poseY = 0, poseAngle = 0;
+    (void)source.GetPartPose(hammerPartId, poseX, poseY, poseAngle);
+    if (std::abs(poseAngle) > 0.003f)
+    {
+        return fail("请先把设计姿态重置为初始静止姿态（先点“重置零件姿态”）");
+    }
+    float pivotX = 0, pivotY = 0;
+    (void)source.GetEndpointWorld(hammerPartId, pivotEndpoint, pivotX, pivotY);
+    int headEndpoint = 0;
+    float headX = 0, headY = 0, bestLength = 0;
+    for (const PaintEndpoint& e : hammer->endpoints)
+    {
+        if (e.id == pivotEndpoint) continue;
+        float ex = 0, ey = 0;
+        (void)source.GetEndpointWorld(hammerPartId, e.id, ex, ey);
+        const float d = std::hypot(ex - pivotX, ey - pivotY);
+        if (d > bestLength) { bestLength = d; headEndpoint = e.id; headX = ex; headY = ey; }
+    }
+    if (headEndpoint == 0 || bestLength < 0.05f)
+    {
+        return fail("请在击锤零件上放一个离枢轴至少 0.05 m 的端点作为击锤头/撞击点");
+    }
+    const HammerDesign defaultStation{};
+    const float offsetX = defaultStation.pivotX - pivotX;
+    const float offsetY = defaultStation.pivotY - pivotY;
+    HammerDesign design{};
+    design.pivotX = defaultStation.pivotX;
+    design.pivotY = defaultStation.pivotY;
+    design.length = bestLength;
+    design.halfHeight = std::clamp(hammer->boxes.front().halfHeight, 0.02f, 0.15f);
+    design.halfDepth = 0.08f;
+    design.mass = std::clamp(hammer->mass, 0.02f, 2.0f);
+    design.restAngle = std::atan2(headY - pivotY, headX - pivotX);
+    design.cockedAngle = design.restAngle + cockingSweepRadians;
+    if (design.cockedAngle > 3.135f)
+    {
+        return fail("击锤静止方向+待击行程超过 Jolt 铰链上限；请调整击锤朝向或减小待击行程");
+    }
+    design.springStiffness = springStiffness;
+    design.springDamping = springDamping;
+    design.cockingSpeed = 7.0f;
+    design.holdSeconds = holdSeconds;
+    design.settleSeconds = settleSeconds;
+    design.sampleRate = 480;
+    std::string bakeError;
+    auto baked = BakeHammerBehavior(design, &bakeError);
+    if (!baked) return fail("蓝图击锤物理解算失败：" + bakeError);
+    baked->usesBlueprintShape = true;
+    baked->blueprintPivotX = design.pivotX;
+    baked->blueprintPivotY = design.pivotY;
+    for (BlueprintShape shape : hammer->shapes)
+    {
+        shape.startX += offsetX; shape.startY += offsetY;
+        shape.endX += offsetX; shape.endY += offsetY;
+        baked->blueprintShapes.push_back(shape);
+    }
+    for (PaintCollisionBox box : hammer->boxes)
+    {
+        box.centerX += offsetX; box.centerY += offsetY;
+        baked->blueprintBoxes.push_back(box);
+    }
+    if (outDesign != nullptr) *outDesign = design;
+    return baked;
+}
+
 std::string SerializeHammerBehaviorJson(const HammerBehaviorPackage& package)
 {
     const HammerDesign& design = package.design;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(GunForge VERSION 0.1.8 LANGUAGES CXX)
+project(GunForge VERSION 0.13.2 LANGUAGES CXX)
 
 option(GUNFORGE_BUILD_TESTS "Build GunForge tests" ON)
 option(GUNFORGE_ENABLE_IMGUI "Enable the Dear ImGui workbench" ON)
@@ -67,6 +67,7 @@ set(GUNFORGE_SOURCES
     src/app/Application.cpp
     src/assembly/AssemblyGraph.cpp
     src/mechanism/FiringCycle.cpp
+    src/workbench/Blueprint3DWorkbench.cpp
     src/workbench/PackageStudio.cpp
     src/workbench/Workbench.cpp
 )
@@ -145,11 +146,15 @@ add_custom_command(TARGET GunForge POST_BUILD
 add_library(GunForgeHammerCore STATIC
     src/modules/BoltGroupAssembly.cpp
     src/modules/BoltModule.cpp
+    src/modules/Blueprint3DPhysics.cpp
+    src/modules/BlueprintSolid3D.cpp
     src/modules/BulletAssembly.cpp
     src/modules/BulletModule.cpp
     src/modules/HammerAssembly.cpp
     src/modules/HammerModule.cpp
     src/modules/HammerPlayback.cpp
+    src/modules/LinkageSystem.cpp
+    src/modules/PaintedPartAssembly.cpp
     src/modules/RealtimeFireMechanism.cpp
     src/modules/TriggerAssembly.cpp
     src/modules/TriggerModule.cpp
@@ -278,4 +283,54 @@ if(GUNFORGE_BUILD_TESTS)
     endif()
 
     add_test(NAME RealtimeFireMechanism COMMAND GunForgeRealtimeMechanismTests)
+
+    add_executable(GunForgeLinkageTests tests/LinkageSystemTests.cpp)
+    target_link_libraries(GunForgeLinkageTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeLinkageTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeLinkageTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME LinkagePhysics COMMAND GunForgeLinkageTests)
+
+    add_executable(GunForgePaintedPartTests tests/PaintedPartAssemblyTests.cpp)
+    target_link_libraries(GunForgePaintedPartTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgePaintedPartTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgePaintedPartTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME PaintedPartPhysics COMMAND GunForgePaintedPartTests)
+
+    add_executable(GunForgeBlueprintTriggerTests tests/BlueprintTriggerTests.cpp)
+    target_link_libraries(GunForgeBlueprintTriggerTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeBlueprintTriggerTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeBlueprintTriggerTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME BlueprintTriggerBake COMMAND GunForgeBlueprintTriggerTests)
+
+    add_executable(GunForgeBlueprintSolid3DTests tests/BlueprintSolid3DTests.cpp)
+    target_link_libraries(GunForgeBlueprintSolid3DTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeBlueprintSolid3DTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeBlueprintSolid3DTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME BlueprintSolid3D COMMAND GunForgeBlueprintSolid3DTests)
+
+    add_executable(GunForgeBlueprint3DPhysicsTests tests/Blueprint3DPhysicsTests.cpp)
+    target_link_libraries(GunForgeBlueprint3DPhysicsTests PRIVATE GunForgeHammerCore)
+    if(MSVC)
+        target_compile_options(GunForgeBlueprint3DPhysicsTests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(GunForgeBlueprint3DPhysicsTests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+
+    add_test(NAME Blueprint3DPhysics COMMAND GunForgeBlueprint3DPhysicsTests)
 endif()

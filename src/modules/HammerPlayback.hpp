@@ -17,6 +17,7 @@ struct HammerPlaybackPose
     float angle = 0.0f;
     float angularVelocity = 0.0f;
     std::array<CollisionBox, kHammerCollisionBoxCount> collisionBoxes{};
+    std::vector<CollisionBox> blueprintBoxes;
 };
 
 [[nodiscard]] std::optional<HammerPlaybackPose>

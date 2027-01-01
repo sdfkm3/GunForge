@@ -56,6 +56,27 @@ std::optional<HammerPlaybackPose> EvaluateHammerPlayback(
             + (next.angularVelocity - previous.angularVelocity) * alpha);
     }
     pose.collisionBoxes = ComputeHammerCollisionBoxes(package.design, pose.angle);
+    pose.blueprintBoxes.clear();
+    if (package.usesBlueprintShape)
+    {
+        const float delta = pose.angle - package.design.restAngle;
+        const float cosine = std::cos(delta);
+        const float sine = std::sin(delta);
+        for (const PaintCollisionBox& authored : package.blueprintBoxes)
+        {
+            const float lx = authored.centerX - package.blueprintPivotX;
+            const float ly = authored.centerY - package.blueprintPivotY;
+            CollisionBox box{};
+            box.centerX = package.blueprintPivotX + cosine * lx - sine * ly;
+            box.centerY = package.blueprintPivotY + sine * lx + cosine * ly;
+            box.centerZ = 0.0f;
+            box.halfX = authored.halfWidth;
+            box.halfY = authored.halfHeight;
+            box.halfZ = package.design.halfDepth;
+            box.rotationZ = delta;
+            pose.blueprintBoxes.push_back(box);
+        }
+    }
     return pose;
 }
 

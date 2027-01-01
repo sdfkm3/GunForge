@@ -14,6 +14,8 @@ int main(const int argumentCount, char** arguments)
     bool traceLink = false;
     int earlyReleaseSteps = -1;
     float callerDelta = -1.0f;
+    bool pullAgainAfterAbort = false;
+    double pullAgainDelay = 0.5;
     for (int index = 1; index < argumentCount; ++index)
     {
         const std::string argument = arguments[index];
@@ -38,6 +40,16 @@ int main(const int argumentCount, char** arguments)
         if (argument == "--trace-link")
         {
             traceLink = true;
+            continue;
+        }
+        if (argument == "--pull-again")
+        {
+            pullAgainAfterAbort = true;
+            continue;
+        }
+        if (argument == "--pull-again-delay" && index + 1 < argumentCount)
+        {
+            pullAgainDelay = std::stod(arguments[++index]);
             continue;
         }
         if (argument == "--early-release-steps" && index + 1 < argumentCount)
@@ -72,7 +84,9 @@ int main(const int argumentCount, char** arguments)
                 || argument == "--sear-mass"
                 || argument == "--sear-pivot-x"
                 || argument == "--sear-pivot-y"
-                || argument == "--sear-pulled-angle"))
+                || argument == "--sear-pulled-angle"
+                || argument == "--trigger-link-radius"
+                || argument == "--sear-link-radius"))
         {
             const float value = std::stof(arguments[++index]);
             if (argument == "--hammer-spring") { design.hammer.springStiffness = value; }
@@ -96,6 +110,8 @@ int main(const int argumentCount, char** arguments)
             else if (argument == "--sear-pivot-x") { design.searPivotX = value; }
             else if (argument == "--sear-pivot-y") { design.searPivotY = value; }
             else if (argument == "--sear-pulled-angle") { design.searPulledAngle = value; }
+            else if (argument == "--trigger-link-radius") { design.triggerSearLinkRadius = value; }
+            else if (argument == "--sear-link-radius") { design.searLinkRadius = value; }
         }
     }
     RealtimeFireMechanism mechanism(design);
@@ -182,6 +198,8 @@ int main(const int argumentCount, char** arguments)
         std::cout << "  after " << settleBeforePull << " s idle: hammer="
                   << ToString(mechanism.GetHammerState())
                   << ", angle=" << mechanism.GetHammerAngle()
+                  << ", trigger=" << mechanism.GetTriggerAngle()
+                  << ", sear=" << mechanism.GetSearAngle()
                   << ", pin=" << ToString(mechanism.GetPinState()) << "\n\n";
         printEvents();
     }
@@ -192,6 +210,8 @@ int main(const int argumentCount, char** arguments)
         return 1;
     }
     bool triggerReleased = false;
+    bool secondPullIssued = false;
+    double earlyReleaseTime = 0.0;
     float maxPinOffset = 0.0f;
     float maxPinVelocity = 0.0f;
     for (int step = 0; step < design.sampleRate * 4; ++step)
@@ -207,6 +227,22 @@ int main(const int argumentCount, char** arguments)
         if (earlyReleaseSteps >= 0 && step + 1 == earlyReleaseSteps && !triggerReleased)
         {
             triggerReleased = mechanism.ReleaseTrigger();
+            earlyReleaseTime = mechanism.GetTimeSeconds();
+            if (pullAgainAfterAbort)
+            {
+                triggerReleased = false;
+            }
+        }
+        if (pullAgainAfterAbort && earlyReleaseSteps >= 0 && !secondPullIssued
+            && mechanism.GetTimeSeconds() >= earlyReleaseTime + pullAgainDelay
+            && mechanism.GetTriggerState() == RealtimeTriggerState::Idle
+            && mechanism.GetHammerState() == RealtimeHammerState::Cocked)
+        {
+            if (mechanism.PullTrigger())
+            {
+                secondPullIssued = true;
+                triggerReleased = false;
+            }
         }
         maxPinOffset = std::max(maxPinOffset, mechanism.GetPinOffset());
         maxPinVelocity = std::max(maxPinVelocity, mechanism.GetPinVelocity());

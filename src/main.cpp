@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string>
@@ -34,11 +36,40 @@ void ReportFailure(const char* message)
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     try
     {
         gunforge::AppSettings settings{};
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::string argument = argv[i];
+            if (argument == "--studio3d")
+            {
+                settings.startInBlueprint3DStudio = true;
+            }
+            else if (argument == "--capture" && i + 1 < argc)
+            {
+                settings.captureScreenshotPath = argv[++i];
+                settings.startInBlueprint3DStudio = true;
+            }
+            else if (argument == "--scenario" && i + 1 < argc)
+            {
+                settings.captureScenario = argv[++i];
+            }
+            else if (argument == "--capture-frames" && i + 1 < argc)
+            {
+                settings.captureAfterFrames = std::max(6, std::atoi(argv[++i]));
+            }
+            else if (argument == "--width" && i + 1 < argc)
+            {
+                settings.windowWidth = std::max(1024, std::atoi(argv[++i]));
+            }
+            else if (argument == "--height" && i + 1 < argc)
+            {
+                settings.windowHeight = std::max(640, std::atoi(argv[++i]));
+            }
+        }
         gunforge::Application application{};
 
         if (!application.Initialize(settings))

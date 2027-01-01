@@ -18,6 +18,7 @@ public:
         ContactA,
         ContactB,
         ContactC,
+        Design,
     };
 
     struct Settings
@@ -31,6 +32,31 @@ public:
     {
         unsigned int bodyA = 0;
         unsigned int bodyB = 0;
+    };
+
+    // One child box of a painted part's compound collision shape, relative to
+    // the part's body origin (authored painted-mass centre).
+    struct LocalCollisionBox
+    {
+        float centerX = 0.0f;
+        float centerY = 0.0f;
+        float halfWidth = 0.05f;
+        float halfHeight = 0.05f;
+    };
+
+    // One child box of a true 3D compound rigid body. All values are relative
+    // to the body origin; euler angles are XYZ radians.
+    struct LocalCollisionBox3D
+    {
+        float centerX = 0.0f;
+        float centerY = 0.0f;
+        float centerZ = 0.0f;
+        float halfX = 0.05f;
+        float halfY = 0.05f;
+        float halfZ = 0.05f;
+        float rotationX = 0.0f;
+        float rotationY = 0.0f;
+        float rotationZ = 0.0f;
     };
 
     PhysicsWorld();
@@ -127,6 +153,69 @@ public:
         float worldPointBX,
         float worldPointBY,
         float distance);
+    // Generic tiny point-mass joint for the behavior-studio linkage solver.
+    // Fixed joints are static anchors; free joints are dynamic bodies. The
+    // tiny collider is isolated to Mechanism/Moving or NonMoving so the
+    // distance-constraint graph, not contact, carries all linkage forces.
+    bool CreatePointMassBody(
+        float x,
+        float y,
+        float mass,
+        bool fixed,
+        unsigned int& outHandle);
+    // True 3D rigid body: full XYZ box half extents and quaternion rotation.
+    bool CreateBoxBody3D(
+        float centerX, float centerY, float centerZ,
+        float halfX, float halfY, float halfZ,
+        float quatX, float quatY, float quatZ, float quatW,
+        float mass, bool fixed, unsigned int& outHandle);
+    [[nodiscard]] bool GetBodyRotationQuaternion(
+        unsigned int handle, float& outX, float& outY, float& outZ, float& outW) const;
+    // Rigid body for a hand-painted gun part. The user-authored collision
+    // boxes become a Jolt StaticCompoundShape; dynamic parts use Design layer
+    // so painted parts can collide with each other and with static parts.
+    bool CreateCompoundBoxBody(
+        float originX,
+        float originY,
+        const std::vector<LocalCollisionBox>& boxes,
+        float mass,
+        float halfDepth,
+        bool fixed,
+        unsigned int& outHandle,
+        CollisionGroup collisionGroup = CollisionGroup::Design);
+    // True 3D StaticCompoundShape from editable XYZ collision boxes.
+    bool CreateCompoundBoxBody3D(
+        float originX,
+        float originY,
+        float originZ,
+        const std::vector<LocalCollisionBox3D>& boxes,
+        float mass,
+        bool fixed,
+        unsigned int& outHandle,
+        CollisionGroup collisionGroup = CollisionGroup::Design);
+    // Revolute pin joint around +Z between two bodies (handleB == 0 attaches
+    // handleA to the hidden static frame at worldPointAX/AY).
+    bool CreateRevoluteJoint(
+        unsigned int handleA,
+        float worldPointAX,
+        float worldPointAY,
+        unsigned int handleB,
+        float worldPointBX,
+        float worldPointBY);
+    // True 3D hinge with an arbitrary world-space hinge axis. Point A/B are
+    // full XYZ world anchors; handleB==0 attaches to the hidden static frame.
+    bool CreateHingeJoint3D(unsigned int handleA,
+        float worldPointAX, float worldPointAY, float worldPointAZ,
+        unsigned int handleB,
+        float worldPointBX, float worldPointBY, float worldPointBZ,
+        float axisX, float axisY, float axisZ);
+    // True 3D rigid rod: fixed distance between full XYZ anchors. handleB==0
+    // anchors to the hidden static frame.
+    bool CreateDistanceLink3D(unsigned int handleA,
+        float worldPointAX, float worldPointAY, float worldPointAZ,
+        unsigned int handleB,
+        float worldPointBX, float worldPointBY, float worldPointBZ,
+        float distance);
 
     [[nodiscard]] bool IsValidBody(unsigned int handle) const;
     // -1 = invalid handle, else JPH::EMotionType (0 static, 1 kinematic, 2 dynamic)
@@ -138,6 +227,10 @@ public:
         float& outZ) const;
     [[nodiscard]] float GetBodyPositionX(unsigned int handle) const;
     [[nodiscard]] float GetBodyVelocityX(unsigned int handle) const;
+    bool GetBodyLinearVelocity(
+        unsigned int handle, float& outX, float& outY, float& outZ) const;
+    bool GetBodyAngularVelocity(
+        unsigned int handle, float& outX, float& outY, float& outZ) const;
     // Rotation around the hinge axis (+Z), in radians.
     [[nodiscard]] float GetBodyAngleZ(unsigned int handle) const;
     [[nodiscard]] float GetBodyAngularVelocityZ(unsigned int handle) const;
@@ -171,6 +264,16 @@ public:
     bool AddBodyTorqueZ(unsigned int handle, float torque);
     // X-axis force/impulse for the isolated firing-pin spring and hammer blow.
     bool AddBodyForceX(unsigned int handle, float force);
+    bool AddBodyForce(unsigned int handle, float forceX, float forceY);
+    bool AddBodyForce3D(unsigned int handle, float forceX, float forceY, float forceZ);
+    bool AddBodyForceAtPoint(
+        unsigned int handle, float forceX, float forceY, float worldX, float worldY);
+    bool AddBodyForceAtPoint3D(unsigned int handle,
+        float forceX, float forceY, float forceZ,
+        float worldX, float worldY, float worldZ);
+    // Teleports a generic point-mass joint and clears its velocity. Used by
+    // the studio editor while paused and by its reset operation.
+    bool SetPointBodyPosition(unsigned int handle, float x, float y);
     bool AddBodyImpulseX(unsigned int handle, float impulse);
     // Brings a mechanism body to rest and disables any hinge motor.
     bool StopBody(unsigned int handle);

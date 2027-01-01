@@ -1,9 +1,11 @@
 #include "app/Application.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 #include "raylib.h"
@@ -300,7 +302,13 @@ bool Application::Initialize(const AppSettings& settings)
     if (!ActivateBakedBullet())
     {
         TraceLog(LOG_WARNING, "Baked bullet unavailable, staying on legacy muzzle flash: %s",
-                 bulletModuleNotice_.c_str());
+            bulletModuleNotice_.c_str());
+    }
+    if (settings_.startInBlueprint3DStudio)
+    {
+        studioOpen_ = true;
+        packageStudio_.Open();
+        packageStudio_.OpenBlueprint3D();
     }
     return true;
 }
@@ -312,15 +320,48 @@ int Application::Run()
         return 1;
     }
 
+    int captureFrame = 0;
+    const bool captureMode = !settings_.captureScreenshotPath.empty();
+    bool captureAfterStudioApply = false;
+    int captureAfterApplyFrame = 0;
+    int triggerFireStage = 0;
+    int triggerFireStageFrames = 0;
+    bool captureTriggerFireReady = false;
     while (!WindowShouldClose())
     {
         const float frameDelta = GetFrameTime();
         if (studioOpen_)
         {
+            if (captureMode && captureFrame < 8
+                && settings_.captureScenario.rfind("pointer-", 0) == 0)
+            {
+                // Scripted pointer verification uses the real pointer/button
+                // path; keep the capture window focused so Raylib feeds the
+                // moved cursor position into ImGui.
+                SetWindowFocused();
+            }
+            if (captureMode && captureFrame == 3 && !settings_.captureScenario.empty())
+            {
+                packageStudio_.RunBlueprint3DCaptureScenario(settings_.captureScenario);
+            }
             BeginDrawing();
             ClearBackground({18, 20, 24, 255});
             const PackageStudioCommand studioCommand = packageStudio_.Draw();
+            const bool takeCapture = captureMode
+                && captureFrame + 1 >= settings_.captureAfterFrames;
+            if (takeCapture)
+            {
+                TakeScreenshot(settings_.captureScreenshotPath.c_str());
+            }
             EndDrawing();
+            if (captureMode)
+            {
+                ++captureFrame;
+                if (takeCapture)
+                {
+                    return 0;
+                }
+            }
             if (studioCommand == PackageStudioCommand::BackToPrototype)
             {
                 studioOpen_ = false;
@@ -361,6 +402,12 @@ int Application::Run()
                 else if (ApplyTriggerPackageToPrototype(*package))
                 {
                     studioOpen_ = false;
+                    if (captureMode && (settings_.captureScenario == "trigger-apply"
+                            || settings_.captureScenario == "trigger-fire"
+                            || settings_.captureScenario == "trigger-install"))
+                    {
+                        captureAfterStudioApply = true;
+                    }
                 }
             }
             else if (studioCommand == PackageStudioCommand::ApplyBulletPackage)
@@ -377,6 +424,60 @@ int Application::Run()
                 }
             }
             continue;
+        }
+        if (captureAfterStudioApply && settings_.captureScenario == "trigger-fire")
+        {
+            if (triggerFireStage == 0)
+            {
+                // Stage a live round, close/lock the bolt and cock the baked
+                // hammer; wait for the physical hammer to reach its Cocked
+                // latch before pulling the freshly installed 3D trigger.
+                toggles_.roundChambered = true;
+                toggles_.boltLocked = true;
+                HandleWorkbenchCommand(WorkbenchCommand::CockHammerModule);
+                triggerFireStage = 1;
+                triggerFireStageFrames = 0;
+            }
+            else if (triggerFireStage == 1)
+            {
+                ++triggerFireStageFrames;
+                if (hammerAssembly_
+                    && hammerAssembly_->GetState() == HammerAssemblyState::Cocked
+                    && firingCycle_.GetState() == FiringCycleState::Cocked)
+                {
+                    if (PullBakedTrigger())
+                    {
+                        AdvanceBakedTrigger(20.0f);
+                        AdvanceBakedTrigger(20.0f);
+                    }
+                    triggerFireStage = 2;
+                    triggerFireStageFrames = 0;
+                }
+                else if (triggerFireStageFrames > 600)
+                {
+                    captureTriggerFireReady = true;
+                }
+            }
+            else if (triggerFireStage == 2 && !captureTriggerFireReady)
+            {
+                ++triggerFireStageFrames;
+                captureTriggerFireReady = firedFlash_ > 0.10f
+                    || lastResult_.state == FiringCycleState::Firing
+                    || lastResult_.state == FiringCycleState::Unlocking
+                    || triggerFireStageFrames > 300;
+            }
+        }
+        else if (captureAfterStudioApply && settings_.captureScenario == "trigger-apply"
+            && captureAfterApplyFrame == 0)
+        {
+            // Release smoke verification for the 3D->behavior-package->prototype
+            // path: exercise the newly installed TriggerAssembly through a real
+            // pull and both of its baked stages (Break, then Pulled/Held).
+            if (PullBakedTrigger())
+            {
+                AdvanceBakedTrigger(20.0f);
+                AdvanceBakedTrigger(20.0f);
+            }
         }
         if (IsKeyPressed(KEY_F2))
         {
@@ -682,17 +783,63 @@ int Application::Run()
         {
             const HammerPlaybackPose& pose = hammerAssembly_->GetPose();
             const CollisionBox& pin = hammerAssembly_->GetFiringPinBox();
-            const bool pinContact = CollisionBoxesOverlap(
-                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
-                pin);
             const bool struckHighlight =
                 hammerAssembly_->GetState() == HammerAssemblyState::Struck;
-            DrawCollisionBoxWireframe(
-                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Shank)],
-                {90, 170, 255, 190});
-            DrawCollisionBoxWireframe(
-                pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
-                struckHighlight ? RED : (pinContact ? ORANGE : GOLD));
+            bool pinContact = false;
+            if (hammerPackage_.usesBlueprintShape)
+            {
+                for (const CollisionBox& box : pose.blueprintBoxes)
+                {
+                    pinContact = pinContact || CollisionBoxesOverlap(box, pin);
+                    DrawCollisionBoxWireframe(box, struckHighlight ? RED : (pinContact ? ORANGE : GOLD));
+                }
+                const float delta = pose.angle - hammerPackage_.design.restAngle;
+                const float cosine = std::cos(delta), sine = std::sin(delta);
+                auto blueprintPoint = [&](const float x, const float y) {
+                    const float dx = x - hammerPackage_.blueprintPivotX;
+                    const float dy = y - hammerPackage_.blueprintPivotY;
+                    return Vector3{hammerPackage_.blueprintPivotX + cosine * dx - sine * dy,
+                        hammerPackage_.blueprintPivotY + sine * dx + cosine * dy, 0.065f};
+                };
+                for (const BlueprintShape& shape : hammerPackage_.blueprintShapes)
+                {
+                    const float radius = std::hypot(shape.endX - shape.startX, shape.endY - shape.startY);
+                    if (shape.type == BlueprintShapeType::Line)
+                        DrawLine3D(blueprintPoint(shape.startX, shape.startY), blueprintPoint(shape.endX, shape.endY), GOLD);
+                    else if (shape.type == BlueprintShapeType::Rectangle)
+                    {
+                        const Vector3 a = blueprintPoint(shape.startX, shape.startY);
+                        const Vector3 b = blueprintPoint(shape.endX, shape.startY);
+                        const Vector3 c = blueprintPoint(shape.endX, shape.endY);
+                        const Vector3 d = blueprintPoint(shape.startX, shape.endY);
+                        DrawLine3D(a, b, GOLD); DrawLine3D(b, c, GOLD); DrawLine3D(c, d, GOLD); DrawLine3D(d, a, GOLD);
+                    }
+                    else
+                    {
+                        const float start = shape.type == BlueprintShapeType::Circle
+                            ? 0.0f : std::atan2(shape.endY - shape.startY, shape.endX - shape.startX);
+                        const float sweep = shape.type == BlueprintShapeType::Circle ? 6.2831853f : shape.sweepAngle;
+                        const int segments = std::clamp(static_cast<int>(std::ceil(std::abs(sweep) / 0.16f)), 8, 48);
+                        Vector3 previous = blueprintPoint(shape.startX + radius * std::cos(start),
+                            shape.startY + radius * std::sin(start));
+                        for (int i = 1; i <= segments; ++i)
+                        {
+                            const float a = start + sweep * static_cast<float>(i) / static_cast<float>(segments);
+                            const Vector3 current = blueprintPoint(shape.startX + radius * std::cos(a),
+                                shape.startY + radius * std::sin(a));
+                            DrawLine3D(previous, current, GOLD); previous = current;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                pinContact = CollisionBoxesOverlap(
+                    pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)], pin);
+                DrawCollisionBoxWireframe(pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Shank)], {90, 170, 255, 190});
+                DrawCollisionBoxWireframe(pose.collisionBoxes[static_cast<std::size_t>(HammerProxyIndex::Head)],
+                    struckHighlight ? RED : (pinContact ? ORANGE : GOLD));
+            }
             DrawCollisionBoxWireframe(
                 pin,
                 struckHighlight ? RED : (pinContact ? ORANGE : Color{255, 140, 60, 255}));
@@ -838,14 +985,121 @@ int Application::Run()
         else if (bakedTrigger)
         {
             triggerAngle = triggerAssembly_->GetPose().angle;
-            DrawCollisionBoxWireframe(
-                triggerAssembly_->GetPose().collisionBoxes[
-                    static_cast<std::size_t>(TriggerProxyIndex::Lever)],
-                {120, 190, 255, 180});
-            DrawCollisionBoxWireframe(
-                triggerAssembly_->GetPose().collisionBoxes[
-                    static_cast<std::size_t>(TriggerProxyIndex::Shoe)],
-                triggerPulled ? GOLD : Color{240, 196, 95, 200});
+            if (triggerPackage_.usesBlueprintShape)
+            {
+                const TriggerPose& pose = triggerAssembly_->GetPose();
+                const float delta = pose.angle - triggerPackage_.design.restAngle;
+                const float cosine = std::cos(delta);
+                const float sine = std::sin(delta);
+                auto blueprintPoint = [&](const float x, const float y) {
+                    const float dx = x - triggerPackage_.blueprintPivotX;
+                    const float dy = y - triggerPackage_.blueprintPivotY;
+                    return Vector3{
+                        triggerPackage_.blueprintPivotX + cosine * dx - sine * dy,
+                        triggerPackage_.blueprintPivotY + sine * dx + cosine * dy,
+                        0.065f};
+                };
+                // Exact XY silhouette from a 3D-authored solid: fill it first
+                // (slightly behind the outline / collision proxies) so the
+                // installed trigger reads as a real object in the prototype.
+                if (!triggerPackage_.blueprintFillPolygon.empty()
+                    && !triggerPackage_.blueprintFillTriangles.empty())
+                {
+                    const auto fillPoint = [&](const std::pair<float, float>& point) {
+                        const float px = point.first;
+                        const float py = point.second;
+                        const float dx = px - triggerPackage_.blueprintPivotX;
+                        const float dy = py - triggerPackage_.blueprintPivotY;
+                        return Vector3{
+                            triggerPackage_.blueprintPivotX + cosine * dx - sine * dy,
+                            triggerPackage_.blueprintPivotY + sine * dx + cosine * dy,
+                            0.045f};
+                    };
+                    const Color fillColor = triggerPulled
+                        ? Color{150, 105, 42, 255} : Color{108, 81, 45, 255};
+                    const std::size_t polygonCount = triggerPackage_.blueprintFillPolygon.size();
+                    for (const std::array<int, 3>& triangle
+                        : triggerPackage_.blueprintFillTriangles)
+                    {
+                        const int a = triangle[0], b = triangle[1], c = triangle[2];
+                        if (a < 0 || b < 0 || c < 0
+                            || static_cast<std::size_t>(a) >= polygonCount
+                            || static_cast<std::size_t>(b) >= polygonCount
+                            || static_cast<std::size_t>(c) >= polygonCount)
+                        {
+                            continue;
+                        }
+                        const Vector3 pa = fillPoint(triggerPackage_.blueprintFillPolygon[
+                            static_cast<std::size_t>(a)]);
+                        const Vector3 pb = fillPoint(triggerPackage_.blueprintFillPolygon[
+                            static_cast<std::size_t>(b)]);
+                        const Vector3 pc = fillPoint(triggerPackage_.blueprintFillPolygon[
+                            static_cast<std::size_t>(c)]);
+                        DrawTriangle3D(pa, pb, pc, fillColor);
+                        DrawTriangle3D(pa, pc, pb, fillColor);
+                    }
+                }
+                for (std::size_t i = 0; i < pose.blueprintBoxes.size(); ++i)
+                {
+                    DrawCollisionBoxWireframe(pose.blueprintBoxes[i],
+                        i == 0 ? Color{120, 190, 255, 210}
+                               : (triggerPulled ? GOLD : Color{240, 196, 95, 210}));
+                }
+                const Color blueprintColor = triggerPulled ? GOLD : Color{255, 222, 133, 255};
+                for (const BlueprintShape& shape : triggerPackage_.blueprintShapes)
+                {
+                    const float radius = std::hypot(shape.endX - shape.startX, shape.endY - shape.startY);
+                    if (shape.type == BlueprintShapeType::Line)
+                    {
+                        DrawLine3D(blueprintPoint(shape.startX, shape.startY),
+                            blueprintPoint(shape.endX, shape.endY), blueprintColor);
+                    }
+                    else if (shape.type == BlueprintShapeType::Rectangle)
+                    {
+                        const Vector3 a = blueprintPoint(shape.startX, shape.startY);
+                        const Vector3 b = blueprintPoint(shape.endX, shape.startY);
+                        const Vector3 c = blueprintPoint(shape.endX, shape.endY);
+                        const Vector3 d = blueprintPoint(shape.startX, shape.endY);
+                        DrawLine3D(a, b, blueprintColor);
+                        DrawLine3D(b, c, blueprintColor);
+                        DrawLine3D(c, d, blueprintColor);
+                        DrawLine3D(d, a, blueprintColor);
+                    }
+                    else
+                    {
+                        const float startAngle = shape.type == BlueprintShapeType::Circle
+                            ? 0.0f : std::atan2(shape.endY - shape.startY, shape.endX - shape.startX);
+                        const float sweep = shape.type == BlueprintShapeType::Circle
+                            ? 6.2831853f : shape.sweepAngle;
+                        const int segments = std::clamp(
+                            static_cast<int>(std::ceil(std::abs(sweep) / 0.16f)), 8, 48);
+                        Vector3 previous = blueprintPoint(
+                            shape.startX + radius * std::cos(startAngle),
+                            shape.startY + radius * std::sin(startAngle));
+                        for (int i = 1; i <= segments; ++i)
+                        {
+                            const float a = startAngle + sweep * static_cast<float>(i)
+                                / static_cast<float>(segments);
+                            const Vector3 current = blueprintPoint(
+                                shape.startX + radius * std::cos(a),
+                                shape.startY + radius * std::sin(a));
+                            DrawLine3D(previous, current, blueprintColor);
+                            previous = current;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                DrawCollisionBoxWireframe(
+                    triggerAssembly_->GetPose().collisionBoxes[
+                        static_cast<std::size_t>(TriggerProxyIndex::Lever)],
+                    {120, 190, 255, 180});
+                DrawCollisionBoxWireframe(
+                    triggerAssembly_->GetPose().collisionBoxes[
+                        static_cast<std::size_t>(TriggerProxyIndex::Shoe)],
+                    triggerPulled ? GOLD : Color{240, 196, 95, 200});
+            }
         }
         else if (triggerPulled)
         {
@@ -858,10 +1112,17 @@ int Application::Run()
             triggerPivotY + triggerRenderDesign.length * std::sin(triggerAngle),
             0.0f,
         };
-        DrawSphere({triggerPivotX, triggerPivotY, 0.0f}, 0.05f, DARKGRAY);
-        DrawLine3D({triggerPivotX, triggerPivotY, 0.0f}, triggerTip,
-                   triggerPulled ? GOLD : kColorTrigger);
-        DrawSphere(triggerTip, 0.06f, triggerPulled ? GOLD : kColorTrigger);
+        if (!(bakedTrigger && triggerPackage_.usesBlueprintShape))
+        {
+            DrawSphere({triggerPivotX, triggerPivotY, 0.0f}, 0.05f, DARKGRAY);
+            DrawLine3D({triggerPivotX, triggerPivotY, 0.0f}, triggerTip,
+                       triggerPulled ? GOLD : kColorTrigger);
+            DrawSphere(triggerTip, 0.06f, triggerPulled ? GOLD : kColorTrigger);
+        }
+        else
+        {
+            DrawSphere({triggerPivotX, triggerPivotY, 0.0f}, 0.05f, DARKGRAY);
+        }
 
         if (realtimeFire && realtimeLinkExperiment_ && realtimeFire_)
         {
@@ -1084,7 +1345,22 @@ int Application::Run()
             HandleWorkbenchCommand(workbenchCommand);
         }
 
+        bool takeAfterApplyCapture = false;
+        if (captureAfterStudioApply)
+        {
+            ++captureAfterApplyFrame;
+            takeAfterApplyCapture = settings_.captureScenario == "trigger-fire"
+                ? captureTriggerFireReady : captureAfterApplyFrame >= 6;
+            if (takeAfterApplyCapture)
+            {
+                TakeScreenshot(settings_.captureScreenshotPath.c_str());
+            }
+        }
         EndDrawing();
+        if (takeAfterApplyCapture)
+        {
+            return 0;
+        }
     }
 
     return 0;
@@ -2003,7 +2279,10 @@ bool Application::IsBakedTriggerActive() const
 bool Application::ActivateBakedTrigger()
 {
     std::string bakeError;
-    const auto baked = BakeTriggerBehavior(TriggerDesign{}, &bakeError);
+    // Prototype trigger is the physics-baked blueprint trigger: a drawn plate
+    // hinged to the frame, pulled by fingertip force and returned by its
+    // painted axial spring in the isolated PaintedPartAssembly solver.
+    const auto baked = BakeBlueprintTriggerBehavior(MakeBlueprintTriggerDesign(), &bakeError);
     if (!baked)
     {
         triggerModuleNotice_ = "Trigger bake failed: " + bakeError;
@@ -2314,12 +2593,6 @@ bool Application::ActivateRealtimeFireGroup()
 
 bool Application::SwitchRealtimeFireGroup(const bool linkExperiment)
 {
-    if (linkExperiment)
-    {
-        realtimeFireNotice_ =
-            "四连杆实验暂停：击锤已改为下置短行程，连杆闩锁与销位待重新调参。";
-        return false;
-    }
     if (IsRealtimeFireActive() && realtimeLinkExperiment_ == linkExperiment)
     {
         return true;

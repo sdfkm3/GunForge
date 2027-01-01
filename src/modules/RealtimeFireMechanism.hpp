@@ -21,10 +21,11 @@ namespace gunforge
 // uses a real Jolt ContactA/ContactB collision between the hammer lever and a
 // dynamic pin body. In contact mode HammerStruck and PrimerStruck both come
 // from Jolt OnContactAdded events (hammer/pin and pin/static primer stop).
-// The contact preset also adds an independent sear pawl on ContactC, driven
-// from the trigger stroke by a servo; TriggerBreak comes from the real
-// hammer/sear OnContactRemoved event. The trigger-to-sear linkage is still a
-// kinematic mapping, not a solved mechanical linkage.
+// The contact preset also adds an independent sear pawl on ContactC; default
+// stable mode drives it from the trigger stroke by a servo, while the optional
+// useSearLinkConstraint mode solves a real trigger->sear DistanceConstraint
+// four-bar. In both modes TriggerBreak comes from the real hammer/sear
+// OnContactRemoved event.
 struct RealtimeMechanismDesign
 {
     TriggerDesign trigger{};
@@ -76,11 +77,11 @@ struct RealtimeMechanismDesign
     float searRestAngle = 0.868f;
     float searPulledAngle = -0.20f;
     float searServoSpeed = 80.0f;
-    // Link mode: a rigid DistanceConstraint joins an anchor pin on the
-    // trigger lever (radius along +X) to an anchor pin on the sear body
-    // (radius along sear +X, may be negative for a crank tail). No sear servo
-    // or return spring is used; trigger rotation drives the sear through the
-    // link, and hammer/sear contact still decides Cocked and Break.
+    // Link mode: a rigid DistanceConstraint joins a signed-radius anchor pin
+    // on the trigger lever to one on the sear body (positive = along the body,
+    // negative = opposite crank tail). During Pulling/Held both servo motors
+    // are off: fingertip torque drives the trigger and the link drives the
+    // sear. The sear servo only holds idle/recovers early aborts.
     bool useSearLinkConstraint = false;
     float triggerSearLinkRadius = 0.30f;
     float searLinkRadius = -0.194f;
@@ -91,8 +92,8 @@ struct RealtimeMechanismDesign
 // Preset for the real-contact experiment. With restitution-free box contact
 // between the full lever collider and the light firing pin, the default
 // 4 N*m/rad mainspring leaves the pin short of its 0.08-unit stop. The contact
-// preset uses a 12 N*m/rad mainspring so the Jolt collision transfers enough
-// energy; threshold mode keeps the original 4 N*m/rad design.
+// preset retunes the short-stroke hammer mainspring, fingertip torque and
+// trigger/sear four-bar anchors; threshold mode keeps the original design.
 [[nodiscard]] RealtimeMechanismDesign MakeContactFireMechanismDesign();
 
 enum class RealtimeHammerState
@@ -222,6 +223,9 @@ private:
     bool searEngageRequested_ = false;
     bool hammerSettling_ = false;
     int hammerSettleSteps_ = 0;
+    bool linkAbortRecovery_ = false;
+    float linkAbortHoldAngle_ = 0.0f;
+    float linkCockedSettledAngle_ = 0.0f;
     unsigned int searContactAddedCount_ = 0;
     unsigned int searContactRemovedCount_ = 0;
     std::vector<RealtimeMechanismEvent> events_;

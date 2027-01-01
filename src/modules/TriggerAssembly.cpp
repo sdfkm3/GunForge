@@ -118,6 +118,26 @@ void TriggerAssembly::SetIdlePose()
     pose_.angle = package_->design.restAngle;
     pose_.angularVelocity = 0.0f;
     pose_.collisionBoxes = ComputeTriggerCollisionBoxes(package_->design, pose_.angle);
+    // Keep the editable blueprint collision proxies populated in the Idle
+    // pose too. Without this, the prototype only receives blueprintBoxes after
+    // Pull() switches to SetPoseFromTime(), so the model's collision wireframes
+    // appeared to exist only while the trigger was moving.
+    pose_.blueprintBoxes.clear();
+    if (package_->usesBlueprintShape)
+    {
+        for (const PaintCollisionBox& box : package_->blueprintBoxes)
+        {
+            CollisionBox posed;
+            posed.centerX = box.centerX;
+            posed.centerY = box.centerY;
+            posed.centerZ = 0.0f;
+            posed.halfX = box.halfWidth;
+            posed.halfY = box.halfHeight;
+            posed.halfZ = package_->design.halfDepth;
+            posed.rotationZ = 0.0f;
+            pose_.blueprintBoxes.push_back(posed);
+        }
+    }
 }
 
 void TriggerAssembly::SetPoseFromTime(const double trackTime)
@@ -126,6 +146,27 @@ void TriggerAssembly::SetPoseFromTime(const double trackTime)
     pose_.angle = sample.angle;
     pose_.angularVelocity = sample.angularVelocity;
     pose_.collisionBoxes = ComputeTriggerCollisionBoxes(package_->design, sample.angle);
+    pose_.blueprintBoxes.clear();
+    if (package_->usesBlueprintShape)
+    {
+        const float delta = sample.angle - package_->design.restAngle;
+        const float cosine = std::cos(delta);
+        const float sine = std::sin(delta);
+        for (const PaintCollisionBox& box : package_->blueprintBoxes)
+        {
+            const float localX = box.centerX - package_->blueprintPivotX;
+            const float localY = box.centerY - package_->blueprintPivotY;
+            CollisionBox posed;
+            posed.centerX = package_->blueprintPivotX + cosine * localX - sine * localY;
+            posed.centerY = package_->blueprintPivotY + sine * localX + cosine * localY;
+            posed.centerZ = 0.0f;
+            posed.halfX = box.halfWidth;
+            posed.halfY = box.halfHeight;
+            posed.halfZ = package_->design.halfDepth;
+            posed.rotationZ = delta;
+            pose_.blueprintBoxes.push_back(posed);
+        }
+    }
 }
 
 bool TriggerAssembly::Pull()

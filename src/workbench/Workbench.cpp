@@ -306,7 +306,12 @@ WorkbenchCommand Workbench::Draw(
         }
         else
         {
-            ImGui::TextDisabled("四连杆实验暂停：击锤已改为下置短行程，连杆闩锁/销位待重新调参");
+            if (ImGui::Button("切到四连杆实验（动态结构）"))
+            {
+                command = WorkbenchCommand::UseRealtimeFireLinkGroup;
+            }
+            ImGui::TextDisabled("四连杆：扳机经 DistanceConstraint 带动重排后的阻铁；击锤/撞针仍真实接触");
+            ImGui::TextDisabled("蓝图枪械零件/端点/碰撞箱/弹簧/装配求解 → 行为包工坊 (F2)");
         }
         if (!realtimeFireView.notice.empty())
         {
@@ -347,7 +352,12 @@ WorkbenchCommand Workbench::Draw(
         {
             command = WorkbenchCommand::UseRealtimeFireGroup;
         }
-        ImGui::TextDisabled("四连杆实验暂停调参中（击锤下置短行程几何已变更）");
+        if (ImGui::Button("开始四连杆实验（动态物理映射）", {-1.0f, 28.0f}))
+        {
+            command = WorkbenchCommand::UseRealtimeFireLinkGroup;
+        }
+        ImGui::TextDisabled("四连杆：扳机—阻铁刚性连杆实时驱动；下置短行程击锤沿轴线撞击撞针");
+        ImGui::TextDisabled("要用蓝图直线/圆/圆弧设计枪械零件并加端点/碰撞箱/弹簧，打开行为包工坊（F2）→ 蓝图枪械 · 物理设计");
         if (!realtimeFireView.notice.empty())
         {
             ImGui::TextWrapped("%s", realtimeFireView.notice.c_str());

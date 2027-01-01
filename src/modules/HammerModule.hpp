@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "modules/PaintedPartAssembly.hpp"
+
 namespace gunforge
 {
 
@@ -114,6 +116,15 @@ struct HammerBehaviorPackage
     // For the default falling direction this value is negative.
     float impactAngularVelocity = 0.0f;
 
+    // 0.9.2 blueprint-authored hammer artwork. Physics/events stay in the
+    // existing HammerDesign/Jolt baker; preview and prototype can render the
+    // actually designed shapes and boxes when usesBlueprintShape is true.
+    bool usesBlueprintShape = false;
+    float blueprintPivotX = 0.0f;
+    float blueprintPivotY = 0.0f;
+    std::vector<BlueprintShape> blueprintShapes;
+    std::vector<PaintCollisionBox> blueprintBoxes;
+
     std::vector<HammerFrame> frames;
     std::vector<HammerEvent> events;
 
@@ -130,6 +141,15 @@ ComputeHammerCollisionBoxes(const HammerDesign& design, float angle);
 // errorMessage when the design is invalid or the simulated cycle gets stuck.
 [[nodiscard]] std::optional<HammerBehaviorPackage>
 BakeHammerBehavior(const HammerDesign& design, std::string* errorMessage = nullptr);
+
+// Blueprint-authored hammer: derive pivot/head lever/mass/rest angle from the
+// drawn assembly and bake through the full Jolt hammer cycle. The returned
+// package carries the authored artwork for preview/prototype rendering.
+[[nodiscard]] std::optional<HammerBehaviorPackage> BakeBlueprintHammerBehaviorFromAssembly(
+    const PaintedPartAssembly& source, int hammerPartId, float springStiffness,
+    float springDamping, float cockingSweepRadians, float holdSeconds,
+    float settleSeconds, HammerDesign* outDesign = nullptr,
+    std::string* errorMessage = nullptr);
 
 // Human-readable, deterministic JSON suitable for inspecting the behavior
 // package outside C++ (frames, collision boxes, events, solver metadata).

@@ -24,6 +24,8 @@ struct TriggerPose
     float angle = 0.0f;
     float angularVelocity = 0.0f;
     std::array<CollisionBox, kTriggerCollisionBoxCount> collisionBoxes{};
+    // 0.8.2: actual authored blueprint collision boxes rotated with the hinge.
+    std::vector<CollisionBox> blueprintBoxes;
 };
 
 struct TriggerAssemblyEvent

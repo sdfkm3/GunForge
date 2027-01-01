@@ -131,6 +131,7 @@ constexpr JPH::ObjectLayer Moving = 1;
 constexpr JPH::ObjectLayer ContactA = 2;
 constexpr JPH::ObjectLayer ContactB = 3;
 constexpr JPH::ObjectLayer ContactC = 4;
+constexpr JPH::ObjectLayer Design = 5;
 }
 
 JPH::ObjectLayer ToObjectLayer(const PhysicsWorld::CollisionGroup group)
@@ -140,6 +141,7 @@ JPH::ObjectLayer ToObjectLayer(const PhysicsWorld::CollisionGroup group)
     case PhysicsWorld::CollisionGroup::ContactA: return Layers::ContactA;
     case PhysicsWorld::CollisionGroup::ContactB: return Layers::ContactB;
     case PhysicsWorld::CollisionGroup::ContactC: return Layers::ContactC;
+    case PhysicsWorld::CollisionGroup::Design: return Layers::Design;
     case PhysicsWorld::CollisionGroup::Mechanism:
     default: return Layers::Moving;
     }
@@ -207,7 +209,9 @@ public:
         const bool hammerSear =
             (object1 == Layers::ContactA && object2 == Layers::ContactC)
             || (object1 == Layers::ContactC && object2 == Layers::ContactA);
-        return hammerPin || hammerSear;
+        const bool paintedParts =
+            object1 == Layers::Design && object2 == Layers::Design;
+        return hammerPin || hammerSear || paintedParts;
     }
 };
 
@@ -846,6 +850,341 @@ bool PhysicsWorld::SetBodyCollisionGroup(
     return true;
 }
 
+bool PhysicsWorld::CreatePointMassBody(
+    const float x,
+    const float y,
+    const float mass,
+    const bool fixed,
+    unsigned int& outHandle)
+{
+    outHandle = 0;
+    if (!initialized_ || !std::isfinite(x) || !std::isfinite(y)
+        || !std::isfinite(mass) || mass <= 0.0f)
+    {
+        return false;
+    }
+
+    JPH::BodyCreationSettings settings(
+        new JPH::BoxShape(JPH::Vec3(0.012f, 0.012f, 0.018f)),
+        JPH::RVec3(x, y, 0.0f),
+        JPH::Quat::sIdentity(),
+        fixed ? JPH::EMotionType::Static : JPH::EMotionType::Dynamic,
+        fixed ? Layers::NonMoving : Layers::Moving);
+    // Gravity is applied explicitly by LinkageSystem so the editor can turn
+    // gravity on/off and scale it without rebuilding bodies.
+    settings.mGravityFactor = 0.0f;
+    settings.mAllowSleeping = false;
+    if (!fixed)
+    {
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+    }
+
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::Body* body = bodyInterface.CreateBody(settings);
+    if (body == nullptr)
+    {
+        return false;
+    }
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, fixed ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::CreateBoxBody3D(
+    const float centerX, const float centerY, const float centerZ,
+    const float halfX, const float halfY, const float halfZ,
+    const float quatX, const float quatY, const float quatZ, const float quatW,
+    const float mass, const bool fixed, unsigned int& outHandle)
+{
+    outHandle = 0;
+    const float values[] = {centerX, centerY, centerZ, halfX, halfY, halfZ,
+        quatX, quatY, quatZ, quatW, mass};
+    for (const float v : values) if (!std::isfinite(v)) return false;
+    if (!initialized_ || halfX <= 0.0f || halfY <= 0.0f || halfZ <= 0.0f || mass <= 0.0f) return false;
+    const float qnorm = std::sqrt(quatX * quatX + quatY * quatY + quatZ * quatZ + quatW * quatW);
+    if (qnorm < 1.0e-5f) return false;
+    const JPH::Quat rotation(quatX / qnorm, quatY / qnorm, quatZ / qnorm, quatW / qnorm);
+    JPH::BodyCreationSettings settings(
+        new JPH::BoxShape(JPH::Vec3(halfX, halfY, halfZ)),
+        JPH::RVec3(centerX, centerY, centerZ), rotation,
+        fixed ? JPH::EMotionType::Static : JPH::EMotionType::Dynamic,
+        fixed ? Layers::NonMoving : Layers::Moving);
+    settings.mGravityFactor = 0.0f;
+    settings.mAllowSleeping = false;
+    if (!fixed)
+    {
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::Body* body = bodyInterface.CreateBody(settings);
+    if (body == nullptr) return false;
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, fixed ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::GetBodyRotationQuaternion(
+    const unsigned int handle, float& outX, float& outY, float& outZ, float& outW) const
+{
+    outX = outY = outZ = 0.0f; outW = 1.0f;
+    if (!IsValidBody(handle)) return false;
+    const JPH::BodyLockRead lock(impl_->physicsSystem.GetBodyLockInterface(), JPH::BodyID(handle - 1));
+    if (!lock.Succeeded()) return false;
+    const JPH::Quat q = lock.GetBody().GetRotation();
+    outX = q.GetX(); outY = q.GetY(); outZ = q.GetZ(); outW = q.GetW();
+    return true;
+}
+
+bool PhysicsWorld::CreateCompoundBoxBody(
+    const float originX,
+    const float originY,
+    const std::vector<LocalCollisionBox>& boxes,
+    const float mass,
+    const float halfDepth,
+    const bool fixed,
+    unsigned int& outHandle,
+    const CollisionGroup collisionGroup)
+{
+    outHandle = 0;
+    if (!initialized_ || boxes.empty() || !std::isfinite(originX) || !std::isfinite(originY)
+        || !std::isfinite(mass) || mass <= 0.0f || !std::isfinite(halfDepth) || halfDepth <= 0.0f)
+    {
+        return false;
+    }
+    JPH::Ref<JPH::StaticCompoundShapeSettings> compound =
+        new JPH::StaticCompoundShapeSettings();
+    for (const LocalCollisionBox& box : boxes)
+    {
+        if (!std::isfinite(box.centerX) || !std::isfinite(box.centerY)
+            || !std::isfinite(box.halfWidth) || !std::isfinite(box.halfHeight)
+            || box.halfWidth <= 0.0f || box.halfHeight <= 0.0f)
+        {
+            return false;
+        }
+        compound->AddShape(
+            JPH::Vec3(box.centerX, box.centerY, 0.0f),
+            JPH::Quat::sIdentity(),
+            new JPH::BoxShape(JPH::Vec3(box.halfWidth, box.halfHeight, halfDepth)));
+    }
+    const JPH::ShapeSettings::ShapeResult shapeResult = compound->Create();
+    if (shapeResult.HasError())
+    {
+        return false;
+    }
+    const JPH::ObjectLayer layer = fixed ? Layers::NonMoving : ToObjectLayer(collisionGroup);
+    JPH::BodyCreationSettings settings(
+        shapeResult.Get(),
+        JPH::RVec3(originX, originY, 0.0f),
+        JPH::Quat::sIdentity(),
+        fixed ? JPH::EMotionType::Static : JPH::EMotionType::Dynamic,
+        layer);
+    settings.mGravityFactor = 0.0f;
+    settings.mAllowSleeping = false;
+    if (!fixed)
+    {
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::Body* body = bodyInterface.CreateBody(settings);
+    if (body == nullptr)
+    {
+        return false;
+    }
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, fixed ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::CreateCompoundBoxBody3D(
+    const float originX,
+    const float originY,
+    const float originZ,
+    const std::vector<LocalCollisionBox3D>& boxes,
+    const float mass,
+    const bool fixed,
+    unsigned int& outHandle,
+    const CollisionGroup collisionGroup)
+{
+    outHandle = 0;
+    if (!initialized_ || boxes.empty() || !std::isfinite(originX) || !std::isfinite(originY)
+        || !std::isfinite(originZ) || !std::isfinite(mass) || mass <= 0.0f)
+    {
+        return false;
+    }
+    JPH::Ref<JPH::StaticCompoundShapeSettings> compound =
+        new JPH::StaticCompoundShapeSettings();
+    for (const LocalCollisionBox3D& box : boxes)
+    {
+        const float values[] = {box.centerX, box.centerY, box.centerZ,
+            box.halfX, box.halfY, box.halfZ,
+            box.rotationX, box.rotationY, box.rotationZ};
+        for (const float value : values)
+        {
+            if (!std::isfinite(value)) return false;
+        }
+        if (box.halfX <= 0.0f || box.halfY <= 0.0f || box.halfZ <= 0.0f) return false;
+        compound->AddShape(
+            JPH::Vec3(box.centerX, box.centerY, box.centerZ),
+            JPH::Quat::sEulerAngles(JPH::Vec3(box.rotationX, box.rotationY, box.rotationZ)),
+            new JPH::BoxShape(JPH::Vec3(box.halfX, box.halfY, box.halfZ)));
+    }
+    const JPH::ShapeSettings::ShapeResult shapeResult = compound->Create();
+    if (shapeResult.HasError()) return false;
+    const JPH::ObjectLayer layer = fixed ? Layers::NonMoving : ToObjectLayer(collisionGroup);
+    JPH::BodyCreationSettings settings(
+        shapeResult.Get(),
+        JPH::RVec3(originX, originY, originZ),
+        JPH::Quat::sIdentity(),
+        fixed ? JPH::EMotionType::Static : JPH::EMotionType::Dynamic,
+        layer);
+    settings.mGravityFactor = 0.0f;
+    settings.mAllowSleeping = false;
+    if (!fixed)
+    {
+        settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        settings.mMassPropertiesOverride.mMass = mass;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    JPH::Body* body = bodyInterface.CreateBody(settings);
+    if (body == nullptr) return false;
+    const JPH::BodyID bodyId = body->GetID();
+    bodyInterface.AddBody(bodyId, fixed ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
+    outHandle = bodyId.GetIndexAndSequenceNumber() + 1;
+    return true;
+}
+
+bool PhysicsWorld::CreateRevoluteJoint(
+    const unsigned int handleA,
+    const float worldPointAX,
+    const float worldPointAY,
+    const unsigned int handleB,
+    const float worldPointBX,
+    const float worldPointBY)
+{
+    if (!IsValidBody(handleA) || (handleB != 0 && !IsValidBody(handleB))
+        || handleA == handleB || !std::isfinite(worldPointAX) || !std::isfinite(worldPointAY)
+        || !std::isfinite(worldPointBX) || !std::isfinite(worldPointBY))
+    {
+        return false;
+    }
+    JPH::HingeConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = JPH::RVec3(worldPointAX, worldPointAY, 0.0f);
+    settings.mPoint2 = JPH::RVec3(worldPointBX, worldPointBY, 0.0f);
+    settings.mHingeAxis1 = settings.mHingeAxis2 = JPH::Vec3::sAxisZ();
+    settings.mNormalAxis1 = settings.mNormalAxis2 = JPH::Vec3::sAxisX();
+    settings.mLimitsMin = -JPH::JPH_PI;
+    settings.mLimitsMax = JPH::JPH_PI;
+    settings.mMaxFrictionTorque = 0.0f;
+
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {
+            handleB == 0 ? impl_->anchorBodyId : JPH::BodyID(handleA - 1),
+            handleB == 0 ? JPH::BodyID(handleA - 1) : JPH::BodyID(handleB - 1),
+        };
+        JPH::BodyLockMultiWrite bodyLocks(
+            impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* bodyA = bodyLocks.GetBody(0);
+        JPH::Body* bodyB = bodyLocks.GetBody(1);
+        if (bodyA != nullptr && bodyB != nullptr)
+        {
+            rawConstraint = settings.Create(*bodyA, *bodyB);
+        }
+    }
+    if (rawConstraint == nullptr)
+    {
+        return false;
+    }
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+    impl_->extraConstraints.emplace_back(rawConstraint);
+    return true;
+}
+
+bool PhysicsWorld::CreateHingeJoint3D(const unsigned int handleA,
+    const float worldPointAX, const float worldPointAY, const float worldPointAZ,
+    const unsigned int handleB,
+    const float worldPointBX, const float worldPointBY, const float worldPointBZ,
+    const float axisX, const float axisY, const float axisZ)
+{
+    if (!IsValidBody(handleA) || (handleB != 0 && !IsValidBody(handleB)) || handleA == handleB
+        || !std::isfinite(worldPointAX) || !std::isfinite(worldPointAY) || !std::isfinite(worldPointAZ)
+        || !std::isfinite(worldPointBX) || !std::isfinite(worldPointBY) || !std::isfinite(worldPointBZ)
+        || !std::isfinite(axisX) || !std::isfinite(axisY) || !std::isfinite(axisZ)) return false;
+    JPH::Vec3 axis(axisX, axisY, axisZ);
+    if (axis.LengthSq() < 1.0e-8f) return false;
+    axis = axis.Normalized();
+    JPH::Vec3 normal = axis.Cross(JPH::Vec3::sAxisX());
+    if (normal.LengthSq() < 0.01f) normal = axis.Cross(JPH::Vec3::sAxisY());
+    normal = normal.Normalized();
+    JPH::HingeConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = handleB == 0
+        ? JPH::RVec3(worldPointBX, worldPointBY, worldPointBZ)
+        : JPH::RVec3(worldPointAX, worldPointAY, worldPointAZ);
+    settings.mPoint2 = handleB == 0
+        ? JPH::RVec3(worldPointAX, worldPointAY, worldPointAZ)
+        : JPH::RVec3(worldPointBX, worldPointBY, worldPointBZ);
+    settings.mHingeAxis1 = settings.mHingeAxis2 = axis;
+    settings.mNormalAxis1 = settings.mNormalAxis2 = normal;
+    settings.mLimitsMin = -JPH::JPH_PI;
+    settings.mLimitsMax = JPH::JPH_PI;
+    settings.mMaxFrictionTorque = 0.0f;
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {
+            handleB == 0 ? impl_->anchorBodyId : JPH::BodyID(handleA - 1),
+            handleB == 0 ? JPH::BodyID(handleA - 1) : JPH::BodyID(handleB - 1)};
+        JPH::BodyLockMultiWrite bodyLocks(impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* bodyA = bodyLocks.GetBody(0);
+        JPH::Body* bodyB = bodyLocks.GetBody(1);
+        if (bodyA != nullptr && bodyB != nullptr) rawConstraint = settings.Create(*bodyA, *bodyB);
+    }
+    if (rawConstraint == nullptr) return false;
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+    impl_->extraConstraints.emplace_back(rawConstraint);
+    return true;
+}
+
+bool PhysicsWorld::CreateDistanceLink3D(const unsigned int handleA,
+    const float worldPointAX, const float worldPointAY, const float worldPointAZ,
+    const unsigned int handleB,
+    const float worldPointBX, const float worldPointBY, const float worldPointBZ,
+    const float distance)
+{
+    if (!IsValidBody(handleA) || (handleB != 0 && !IsValidBody(handleB)) || handleA == handleB
+        || !(distance > 0.0f) || !std::isfinite(distance)
+        || !std::isfinite(worldPointAX) || !std::isfinite(worldPointAY) || !std::isfinite(worldPointAZ)
+        || !std::isfinite(worldPointBX) || !std::isfinite(worldPointBY) || !std::isfinite(worldPointBZ))
+        return false;
+    JPH::DistanceConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = JPH::RVec3(worldPointAX, worldPointAY, worldPointAZ);
+    settings.mPoint2 = JPH::RVec3(worldPointBX, worldPointBY, worldPointBZ);
+    settings.mMinDistance = distance;
+    settings.mMaxDistance = distance;
+    JPH::TwoBodyConstraint* rawConstraint = nullptr;
+    {
+        const JPH::BodyID bodyIds[2] = {
+            handleB == 0 ? impl_->anchorBodyId : JPH::BodyID(handleA - 1),
+            handleB == 0 ? JPH::BodyID(handleA - 1) : JPH::BodyID(handleB - 1)};
+        JPH::BodyLockMultiWrite bodyLocks(impl_->physicsSystem.GetBodyLockInterface(), bodyIds, 2);
+        JPH::Body* bodyA = bodyLocks.GetBody(0);
+        JPH::Body* bodyB = bodyLocks.GetBody(1);
+        if (bodyA != nullptr && bodyB != nullptr) rawConstraint = settings.Create(*bodyA, *bodyB);
+    }
+    if (rawConstraint == nullptr) return false;
+    impl_->physicsSystem.AddConstraint(rawConstraint);
+    impl_->extraConstraints.emplace_back(rawConstraint);
+    return true;
+}
+
 bool PhysicsWorld::CreateDistanceLink(
     const unsigned int handleA,
     const float worldPointAX,
@@ -951,6 +1290,48 @@ float PhysicsWorld::GetBodyVelocityX(const unsigned int handle) const
     }
 
     return lock.GetBody().GetLinearVelocity().GetX();
+}
+
+bool PhysicsWorld::GetBodyLinearVelocity(
+    const unsigned int handle,
+    float& outX,
+    float& outY,
+    float& outZ) const
+{
+    outX = 0.0f;
+    outY = 0.0f;
+    outZ = 0.0f;
+    if (!IsValidBody(handle))
+    {
+        return false;
+    }
+    const JPH::BodyLockRead lock(
+        impl_->physicsSystem.GetBodyLockInterface(),
+        JPH::BodyID(handle - 1));
+    if (!lock.Succeeded())
+    {
+        return false;
+    }
+    const JPH::Vec3 velocity = lock.GetBody().GetLinearVelocity();
+    outX = velocity.GetX();
+    outY = velocity.GetY();
+    outZ = velocity.GetZ();
+    return true;
+}
+
+bool PhysicsWorld::GetBodyAngularVelocity(
+    const unsigned int handle, float& outX, float& outY, float& outZ) const
+{
+    outX = outY = outZ = 0.0f;
+    if (!IsValidBody(handle)) return false;
+    const JPH::BodyLockRead lock(
+        impl_->physicsSystem.GetBodyLockInterface(), JPH::BodyID(handle - 1));
+    if (!lock.Succeeded()) return false;
+    const JPH::Vec3 velocity = lock.GetBody().GetAngularVelocity();
+    outX = velocity.GetX();
+    outY = velocity.GetY();
+    outZ = velocity.GetZ();
+    return true;
 }
 
 bool PhysicsWorld::GetBodyPosition(
@@ -1306,6 +1687,92 @@ bool PhysicsWorld::AddBodyImpulseX(const unsigned int handle, const float impuls
     bodyInterface.AddImpulse(
         JPH::BodyID(handle - 1),
         JPH::Vec3(impulse, 0.0f, 0.0f));
+    return true;
+}
+
+bool PhysicsWorld::AddBodyForce(const unsigned int handle, const float forceX, const float forceY)
+{
+    if (!IsValidBody(handle) || !std::isfinite(forceX) || !std::isfinite(forceY))
+    {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddForce(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(forceX, forceY, 0.0f),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::AddBodyForceAtPoint(
+    const unsigned int handle,
+    const float forceX,
+    const float forceY,
+    const float worldX,
+    const float worldY)
+{
+    if (!IsValidBody(handle) || !std::isfinite(forceX) || !std::isfinite(forceY)
+        || !std::isfinite(worldX) || !std::isfinite(worldY))
+    {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddForce(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(forceX, forceY, 0.0f),
+        JPH::RVec3(worldX, worldY, 0.0f),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::AddBodyForce3D(
+    const unsigned int handle, const float forceX, const float forceY, const float forceZ)
+{
+    if (!IsValidBody(handle) || !std::isfinite(forceX) || !std::isfinite(forceY)
+        || !std::isfinite(forceZ))
+    {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddForce(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(forceX, forceY, forceZ),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::AddBodyForceAtPoint3D(
+    const unsigned int handle,
+    const float forceX, const float forceY, const float forceZ,
+    const float worldX, const float worldY, const float worldZ)
+{
+    if (!IsValidBody(handle) || !std::isfinite(forceX) || !std::isfinite(forceY)
+        || !std::isfinite(forceZ) || !std::isfinite(worldX) || !std::isfinite(worldY)
+        || !std::isfinite(worldZ))
+    {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    bodyInterface.AddForce(
+        JPH::BodyID(handle - 1),
+        JPH::Vec3(forceX, forceY, forceZ),
+        JPH::RVec3(worldX, worldY, worldZ),
+        JPH::EActivation::Activate);
+    return true;
+}
+
+bool PhysicsWorld::SetPointBodyPosition(const unsigned int handle, const float x, const float y)
+{
+    if (!IsValidBody(handle) || !std::isfinite(x) || !std::isfinite(y))
+    {
+        return false;
+    }
+    JPH::BodyInterface& bodyInterface = impl_->physicsSystem.GetBodyInterface();
+    const JPH::BodyID bodyId(handle - 1);
+    bodyInterface.SetLinearVelocity(bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetAngularVelocity(bodyId, JPH::Vec3::sZero());
+    bodyInterface.SetPositionAndRotation(
+        bodyId, JPH::RVec3(x, y, 0.0f), JPH::Quat::sIdentity(), JPH::EActivation::Activate);
     return true;
 }
 

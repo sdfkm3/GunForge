@@ -34,6 +34,10 @@ public:
     void Shutdown();
     // Called when the studio is entered. Bakes a default sample on first use.
     void Open();
+    // Opens the true 3D solid workspace without touching the legacy 2D
+    // blueprint page or its PaintedPartAssembly document.
+    void OpenBlueprint3D();
+    void RunBlueprint3DCaptureScenario(const std::string& scenario);
 
     PackageStudioCommand Draw();
     [[nodiscard]] const HammerBehaviorPackage* GetHammerPackage() const;

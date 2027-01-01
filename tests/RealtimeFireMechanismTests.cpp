@@ -332,6 +332,107 @@ int main()
                   << " s, pinReturned=" << contactReturn->timeSeconds << " s\n";
     }
 
+    RealtimeMechanismDesign linkDesign = MakeContactFireMechanismDesign();
+    linkDesign.useSearLinkConstraint = true;
+    const RealtimeRun linkRun = RunRealtimeShot(linkDesign, 1.0 / 240.0, true);
+    const RealtimeMechanismEvent* linkBreak =
+        FindEvent(linkRun.events, RealtimeMechanismEventType::TriggerBreak);
+    const RealtimeMechanismEvent* linkHammer =
+        FindEvent(linkRun.events, RealtimeMechanismEventType::HammerStruck);
+    const RealtimeMechanismEvent* linkPrimer =
+        FindEvent(linkRun.events, RealtimeMechanismEventType::PrimerStruck);
+    const RealtimeMechanismEvent* linkReturn =
+        FindEvent(linkRun.events, RealtimeMechanismEventType::PinReturned);
+    failures += Expect(linkDesign.useSearContactConstraints
+                           && Near(linkDesign.triggerSearLinkRadius, -0.20)
+                           && Near(linkDesign.searLinkRadius, 0.14)
+                           && linkRun.initialized && linkRun.shotCompleted
+                           && linkRun.hammerState == RealtimeHammerState::Struck
+                           && linkRun.triggerState == RealtimeTriggerState::Idle
+                           && linkRun.pinState == RealtimePinState::Rest
+                           && linkBreak != nullptr && linkHammer != nullptr
+                           && linkPrimer != nullptr && linkReturn != nullptr
+                           && linkRun.searContactsAdded >= 1
+                           && linkRun.searContactsRemoved >= 1
+                           && std::abs(linkRun.hammerStrikeAngle - 1.5707963f) < 0.12f,
+        "new-pivot trigger/sear rigid-link four-bar completes the short-stroke axis shot");
+    if (linkBreak != nullptr && linkHammer != nullptr
+        && linkPrimer != nullptr && linkReturn != nullptr)
+    {
+        std::cout << "  link four-bar chain: break=" << linkBreak->timeSeconds
+                  << " s, hammer=" << linkHammer->timeSeconds
+                  << " s, primer=" << linkPrimer->timeSeconds
+                  << " s, pinReturned=" << linkReturn->timeSeconds << " s\n";
+    }
+
+    RealtimeFireMechanism linkAbort(linkDesign);
+    bool linkAbortOk = linkAbort.Initialize(&error) && linkAbort.CockHammer();
+    for (int i = 0; i < linkDesign.sampleRate * 2
+         && linkAbort.GetHammerState() != RealtimeHammerState::Cocked; ++i)
+    {
+        linkAbort.Advance(1.0 / linkDesign.sampleRate);
+    }
+    linkAbortOk = linkAbortOk && linkAbort.GetHammerState() == RealtimeHammerState::Cocked
+        && linkAbort.PullTrigger();
+    linkAbort.Advance(1.0 / linkDesign.sampleRate);
+    linkAbort.Advance(1.0 / linkDesign.sampleRate);
+    const bool linkEarlyReleased = linkAbort.ReleaseTrigger();
+    for (int i = 0; i < linkDesign.sampleRate * 2; ++i)
+    {
+        linkAbort.Advance(1.0 / linkDesign.sampleRate);
+    }
+    failures += Expect(linkAbortOk && linkEarlyReleased
+                           && linkAbort.HasEvent(RealtimeMechanismEventType::TriggerReset)
+                           && !linkAbort.HasEvent(RealtimeMechanismEventType::TriggerBreak)
+                           && !linkAbort.HasEvent(RealtimeMechanismEventType::HammerStruck)
+                           && linkAbort.GetTriggerState() == RealtimeTriggerState::Idle
+                           && linkAbort.GetHammerState() == RealtimeHammerState::Cocked
+                           && linkAbort.GetPinState() == RealtimePinState::Rest
+                           && Near(linkAbort.GetTriggerAngle(), linkDesign.trigger.restAngle, 0.03f)
+                           && Near(linkAbort.GetSearAngle(), linkDesign.searRestAngle, 0.03f)
+                           && Near(linkAbort.GetHammerAngle(), linkDesign.hammer.cockedAngle, 0.12f)
+                           && linkAbort.GetHammerAngle() >= linkDesign.hammer.cockedAngle,
+        "linked four-bar early abort returns both cranks to rest and recocks the hammer");
+
+    const bool linkRepullOk = linkAbort.PullTrigger();
+    bool linkRepullReleased = false;
+    for (int i = 0; i < linkDesign.sampleRate * 2; ++i)
+    {
+        linkAbort.Advance(1.0 / linkDesign.sampleRate);
+        if (!linkRepullReleased
+            && linkAbort.HasEvent(RealtimeMechanismEventType::PrimerStruck))
+        {
+            linkRepullReleased = linkAbort.ReleaseTrigger();
+        }
+        if (linkRepullReleased
+            && linkAbort.GetHammerState() == RealtimeHammerState::Struck
+            && linkAbort.GetPinState() == RealtimePinState::Rest
+            && linkAbort.GetTriggerState() == RealtimeTriggerState::Idle
+            && linkAbort.HasEvent(RealtimeMechanismEventType::TriggerReset))
+        {
+            break;
+        }
+    }
+    std::cout << "  link repull: accepted=" << linkRepullOk
+              << " released=" << linkRepullReleased
+              << " hammer=" << ToString(linkAbort.GetHammerState())
+              << " trigger=" << ToString(linkAbort.GetTriggerState())
+              << " pin=" << ToString(linkAbort.GetPinState())
+              << " hammerAngle=" << linkAbort.GetHammerAngle()
+              << " triggerAngle=" << linkAbort.GetTriggerAngle()
+              << " searAngle=" << linkAbort.GetSearAngle()
+              << " break=" << linkAbort.HasEvent(RealtimeMechanismEventType::TriggerBreak)
+              << " primer=" << linkAbort.HasEvent(RealtimeMechanismEventType::PrimerStruck)
+              << " strikeAngle=" << linkAbort.GetHammerStrikeAngle() << '\n';
+    failures += Expect(linkRepullOk && linkRepullReleased
+                           && linkAbort.GetHammerState() == RealtimeHammerState::Struck
+                           && linkAbort.GetPinState() == RealtimePinState::Rest
+                           && linkAbort.GetTriggerState() == RealtimeTriggerState::Idle
+                           && linkAbort.HasEvent(RealtimeMechanismEventType::TriggerBreak)
+                           && linkAbort.HasEvent(RealtimeMechanismEventType::PrimerStruck)
+                           && std::abs(linkAbort.GetHammerStrikeAngle() - 1.5707963f) < 0.12f,
+        "linked four-bar fires normally on the pull after an early abort");
+
     RealtimeFireMechanism latchMechanism(MakeContactFireMechanismDesign());
     bool latchOk = latchMechanism.Initialize(&error) && latchMechanism.CockHammer();
     for (int i = 0; i < latchMechanism.GetDesign().sampleRate * 2

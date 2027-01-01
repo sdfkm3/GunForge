@@ -30,6 +30,12 @@ struct AppSettings
     int windowHeight = 720;
     const char* windowTitle = "GunForge - 枪械机构原型";
     bool enableVsync = true;
+    // In-process release smoke verification: open the 3D blueprint workspace,
+    // optionally apply a visible edit and save a real framebuffer screenshot.
+    bool startInBlueprint3DStudio = false;
+    std::string captureScreenshotPath;
+    int captureAfterFrames = 10;
+    std::string captureScenario;
 };
 
 class Application
